@@ -903,6 +903,15 @@ Handlers for a hook run sequentially in registration order.
   continues. Construct the manager with
   `new HooksManager(custom, { throwOnHandlerError: true })` to propagate
   errors instead (useful in tests).
+- **Blocking hooks fail closed**: `PreToolUse` and `UserPromptSubmit` don't
+  skip failures, because the failing handler may be the guard that would
+  have blocked. If the payload fails validation, a handler, matcher or
+  filter throws, a handler returns an invalid result, or the chain is
+  aborted before every handler ran, the emit returns `blocked: true` with a
+  `blockReason` (the error itself is only logged). A blocked `PreToolUse`
+  gives the model the usual blocked tool output with that reason and the
+  tool does not run; a blocked `UserPromptSubmit` rejects the call. Other
+  hooks keep the log-and-continue policy above.
 
 **Async fire-and-forget handlers**
 

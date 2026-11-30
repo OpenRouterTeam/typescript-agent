@@ -1598,7 +1598,10 @@ export class ModelResult<
         // Every entry in `results` passed the PreToolUseResult schema (see
         // EmitResult.results invariant), so no structural re-narrowing needed.
         const block = preResult.results.find((r) => r.block)?.block;
-        const reason = typeof block === 'string' ? block : 'Blocked by PreToolUse hook';
+        const reason =
+          typeof block === 'string'
+            ? block
+            : (preResult.blockReason ?? 'Blocked by PreToolUse hook');
         return {
           type: 'hook_blocked',
           toolCall,
@@ -2722,7 +2725,8 @@ export class ModelResult<
 
     if (preResult.blocked) {
       const block = preResult.results.find((result) => result.block)?.block;
-      const reason = typeof block === 'string' ? block : 'Blocked by PreToolUse hook';
+      const reason =
+        typeof block === 'string' ? block : (preResult.blockReason ?? 'Blocked by PreToolUse hook');
       this.preparedToolCalls.set(toolCall.id, {
         type: 'blocked',
         reason,
@@ -2950,7 +2954,9 @@ export class ModelResult<
     if (emit.blocked) {
       // Every entry in `results` passed the UserPromptSubmitResult schema.
       const reject = emit.results.find((r) => r.reject)?.reject;
-      throw new Error(typeof reject === 'string' ? reject : 'Prompt rejected by hook');
+      throw new Error(
+        typeof reject === 'string' ? reject : (emit.blockReason ?? 'Prompt rejected by hook'),
+      );
     }
 
     if (!emit.mutated) {

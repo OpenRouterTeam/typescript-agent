@@ -121,11 +121,19 @@ export interface EmitResult<R, P> {
   /** The payload after all mutation piping has been applied. */
   readonly finalPayload: P;
   /**
-   * True if any handler triggered a block/reject short-circuit, or if the
-   * chain of a blocking hook (PreToolUse, UserPromptSubmit) was aborted
-   * before every handler ran.
+   * True if any handler triggered a block/reject short-circuit, or if a
+   * blocking hook (PreToolUse, UserPromptSubmit) failed closed: its chain
+   * was aborted before every handler ran, its payload failed validation, or
+   * (outside strict mode) a handler, matcher or filter threw or a handler
+   * returned an invalid result.
    */
   readonly blocked: boolean;
+  /**
+   * Why a blocking hook failed closed. Set only in the fail-closed cases
+   * listed on `blocked`; a handler's own block/reject reason stays in
+   * `results`. Error details are logged, not included here.
+   */
+  readonly blockReason?: string;
   /**
    * True if any handler's result actually piped a mutation into the payload
    * (e.g. PreToolUse `mutatedInput`, UserPromptSubmit `mutatedPrompt`).

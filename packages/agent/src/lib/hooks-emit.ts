@@ -67,6 +67,13 @@ function isPlainMutableObject(value: unknown): value is Record<string, unknown> 
  *   `abortInflight()` has a deterministic effect on the chain itself (not just
  *   on handlers that happen to consult the signal). For hooks with a block
  *   field, bailing out before every handler ran reports `blocked: true`.
+ * - Fail closed for blocking hooks: for a hook with a block field
+ *   (PreToolUse, UserPromptSubmit), a throwing handler, matcher or filter,
+ *   or a handler result that fails `options.resultSchema`, stops the chain
+ *   with `blocked: true` and a `blockReason` instead of being logged and
+ *   skipped, because the failing handler may be the guard that would have
+ *   blocked. Other hooks keep log-and-continue. Strict mode
+ *   (`throwOnHandlerError`) still re-throws.
  *
  * Payload isolation: the initial payload is shallow-cloned before entering the
  * chain so mutation piping (via {@link HOOK_BEHAVIOR}) doesn't mutate the
@@ -98,12 +105,22 @@ export async function executeHandlerChain<P, R>(
       } as P)
     : initialPayload;
   let blocked = false;
+  let blockReason: string | undefined;
   let mutated = false;
 
   // Per-hook mutation/block behavior. Hooks absent from the table (all
   // observation-only hooks and every custom hook) collect results without
   // altering the payload or short-circuiting.
   const behavior = (HOOK_BEHAVIOR as Partial<Record<string, HookBehavior>>)[options.hookName];
+  const failsClosed = behavior?.blockField !== undefined;
+  // Blocking hooks route every handler/matcher/filter/result failure through
+  // the catch blocks below so it can fail closed instead of being skipped.
+  const gateOptions: ExecuteChainOptions = failsClosed
+    ? {
+        ...options,
+        throwOnHandlerError: true,
+      }
+    : options;
 
   for (let i = 0; i < entries.length; i++) {
     // Cooperative abort: bail out of the chain when abortInflight() has fired.
@@ -113,8 +130,9 @@ export async function executeHandlerChain<P, R>(
       // A hook that can block (PreToolUse, UserPromptSubmit) fails closed:
       // the handlers left unrun may include the guard that would have
       // blocked, so an aborted chain must not read as an approval.
-      if (behavior?.blockField) {
+      if (failsClosed) {
         blocked = true;
+        blockReason = `Blocked: ${options.hookName} hook chain was aborted before every handler ran`;
       }
       break;
     }
@@ -127,14 +145,28 @@ export async function executeHandlerChain<P, R>(
     // Matcher and filter checks run under the same error policy as handlers:
     // in non-strict mode a throwing user-supplied matcher function or filter
     // is logged and the entry skipped, instead of crashing the whole chain.
-    const gate = evaluateEntryGate(entry, currentPayload, i, options);
+    let gate: 'run' | 'skip';
+    try {
+      gate = evaluateEntryGate(entry, currentPayload, i, gateOptions);
+    } catch (error) {
+      if (options.throwOnHandlerError) {
+        throw error;
+      }
+      console.warn(
+        `[HooksManager] Matcher/filter for handler ${i} of hook "${options.hookName}" threw; failing closed:`,
+        error,
+      );
+      blocked = true;
+      blockReason = `Blocked: ${options.hookName} hook matcher/filter for handler ${i} threw`;
+      break;
+    }
     if (gate === 'skip') {
       continue;
     }
 
     try {
       const returnValue = await entry.handler(currentPayload, context);
-      const outcome = classifyHandlerReturn<R>(returnValue, i, options);
+      const outcome = classifyHandlerReturn<R>(returnValue, i, gateOptions);
 
       if (outcome.kind === 'async') {
         // Fire-and-forget: track the (optional) work promise for drain/timeout.
@@ -169,6 +201,15 @@ export async function executeHandlerChain<P, R>(
       if (options.throwOnHandlerError) {
         throw error;
       }
+      if (failsClosed) {
+        console.warn(
+          `[HooksManager] Handler ${i} for hook "${options.hookName}" failed; failing closed:`,
+          error,
+        );
+        blocked = true;
+        blockReason = `Blocked: ${options.hookName} hook handler ${i} failed`;
+        break;
+      }
       console.warn(`[HooksManager] Handler ${i} for hook "${options.hookName}" threw:`, error);
     }
   }
@@ -178,6 +219,9 @@ export async function executeHandlerChain<P, R>(
     pending,
     finalPayload: currentPayload,
     blocked,
+    ...(blockReason !== undefined && {
+      blockReason,
+    }),
     mutated,
   };
 }
