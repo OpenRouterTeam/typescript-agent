@@ -845,6 +845,13 @@ const result = callModel(client, { model, input, tools, hooks });
 
 **Built-in hooks**
 
+> [!NOTE]
+> `toolInput` in tool hook payloads is the model's JSON arguments before the
+> tool's `inputSchema` runs, so defaults, coercions and transforms are not
+> applied yet. `mutatedInput` is parsed by `inputSchema` like the original
+> arguments. To allow or deny on a field value, parse first:
+> `inputSchema.safeParse(toolInput)`, so the check sees what `execute` gets.
+
 | Hook | Fires | Result fields |
 |---|---|---|
 | `PreToolUse` | Before every client-tool execution (auto, approval-resume, and hook-allowed paths) | `mutatedInput` replaces the tool's arguments; `block: true \| string` skips execution and reports the reason as the tool's error output |
