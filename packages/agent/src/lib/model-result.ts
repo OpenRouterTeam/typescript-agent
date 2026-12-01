@@ -99,6 +99,7 @@ import type { AsyncToolInvocation } from './tool-executor.js';
 import {
   applyOnResponseReceivedHooks,
   assertUniqueClientToolNames,
+  computeToolFingerprint,
   executeTool,
   isAsyncToolInvocation,
   validateToolInput,
@@ -2977,6 +2978,7 @@ export class ModelResult<
    */
   private async settleAsyncInvocationAsUnsent(
     tc: ParsedToolCall<TTools[number]>,
+    tool: Tool,
     invocation: AsyncToolInvocation,
   ): Promise<UnsentToolResult<TTools>> {
     if (invocation.asyncMode === 'background') {
@@ -2997,10 +2999,14 @@ export class ModelResult<
     }
 
     const registry = this.ensureAsyncToolRegistry();
+    const toolFingerprint = await computeToolFingerprint(tool);
     const liveTask = registry.trackDeferred({
       callId: tc.id,
       taskId: invocation.taskId,
       name: String(tc.name),
+      ...(toolFingerprint !== undefined && {
+        toolFingerprint,
+      }),
       ...(invocation.pollAfterMs !== undefined && {
         pollAfterMs: invocation.pollAfterMs,
       }),
@@ -3012,6 +3018,9 @@ export class ModelResult<
       callId: tc.id,
       taskId: invocation.taskId,
       name: String(tc.name),
+      ...(toolFingerprint !== undefined && {
+        toolFingerprint,
+      }),
       mode: 'defer',
       status: 'working',
       startedAt: liveTask.startedAt,
@@ -3088,7 +3097,7 @@ export class ModelResult<
       }
 
       if (isAsyncToolInvocation(result)) {
-        return this.settleAsyncInvocationAsUnsent(tc, result);
+        return this.settleAsyncInvocationAsUnsent(tc, tool, result);
       }
 
       if (result.error) {
@@ -4187,6 +4196,8 @@ export class ModelResult<
     const source = isMcpTool(tool) ? 'mcp' : 'client';
     const logLimits = isUnifiedTool(tool) ? tool.function.logLimits : undefined;
 
+    const toolFingerprint = await computeToolFingerprint(tool);
+
     if (invocation.asyncMode === 'defer') {
       const collision = this.rejectDuplicateTaskId(toolCall, invocation.taskId, source);
       if (collision) {
@@ -4196,6 +4207,9 @@ export class ModelResult<
         callId: toolCall.id,
         taskId: invocation.taskId,
         name: String(toolCall.name),
+        ...(toolFingerprint !== undefined && {
+          toolFingerprint,
+        }),
         ...(invocation.expiresAt !== undefined && {
           expiresAt: invocation.expiresAt,
         }),
@@ -4208,6 +4222,9 @@ export class ModelResult<
         callId: toolCall.id,
         taskId: invocation.taskId,
         name: String(toolCall.name),
+        ...(toolFingerprint !== undefined && {
+          toolFingerprint,
+        }),
         mode: 'defer',
         status: 'working',
         startedAt: liveTask.startedAt,
@@ -4238,6 +4255,9 @@ export class ModelResult<
       taskId,
       callId: toolCall.id,
       toolName: String(toolCall.name),
+      ...(toolFingerprint !== undefined && {
+        toolFingerprint,
+      }),
       mode: isAgentTool(tool) ? 'agent' : 'background',
       controller,
       ...(logLimits !== undefined && {
@@ -6186,6 +6206,7 @@ export class ModelResult<
         unsentResults.push(
           await this.settleAsyncInvocationAsUnsent(
             toolCall as ParsedToolCall<TTools[number]>,
+            tool,
             result,
           ),
         );

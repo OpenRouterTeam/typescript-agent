@@ -4,7 +4,7 @@ import type * as models from '@openrouter/sdk/models';
 import type { CallModelInput } from '../lib/async-params.js';
 import { appendToMessages, updateState } from '../lib/conversation-state.js';
 import type { ModelResult } from '../lib/model-result.js';
-import { validateToolOutput } from '../lib/tool-executor.js';
+import { computeToolFingerprint, validateToolOutput } from '../lib/tool-executor.js';
 import { TASK_RESULT_BOUNDARY } from '../lib/tool-task.js';
 import type { PendingAsyncTool, StateAccessor, Tool, ToolTaskStatus } from '../lib/tool-types.js';
 import { isClientTool, isUnifiedTool } from '../lib/tool-types.js';
@@ -209,6 +209,14 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
      * webhook cannot settle a different tool's task through them.
      */
     expectToolName?: string;
+    /**
+     * Ownership guard: every resolved task must match this tool's identity
+     * (name AND schema fingerprint) or the call throws BEFORE anything is
+     * persisted. Set by the typed `.resolve()`/`.fail()`/`.cancel()` methods
+     * so a separate tool instance with the same public name and a looser
+     * `outputSchema` cannot settle another tool's pending task.
+     */
+    expectTool?: Tool;
   },
   options?: RequestOptions,
 ): Promise<ModelResult<TTools> | null> {
@@ -239,14 +247,35 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
     // third-party systems — a lower-trust webhook must not be able to
     // settle a DIFFERENT tool's task through a tool-bound completion
     // method (confused deputy; it would also skip that tool's
-    // outputSchema validation).
-    if (request.expectToolName !== undefined && task.name !== request.expectToolName) {
+    // outputSchema validation). Check both tool name and schema fingerprint
+    // so a separate tool definition with the same public name and a looser
+    // outputSchema cannot substitute its own schema.
+    const expectedToolName =
+      request.expectTool && isClientTool(request.expectTool)
+        ? request.expectTool.function.name
+        : request.expectToolName;
+    if (expectedToolName !== undefined && task.name !== expectedToolName) {
       throw new Error(
-        `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", not "${request.expectToolName}" — use the owning tool's completion methods (or the untyped resumeToolResults entry point).`,
+        `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", not "${expectedToolName}" — use the owning tool's completion methods (or the untyped resumeToolResults entry point).`,
       );
     }
+    if (task.toolFingerprint !== undefined) {
+      const boundTool =
+        request.expectTool ??
+        (expectedToolName !== undefined
+          ? request.tools?.find((t) => isClientTool(t) && t.function.name === expectedToolName)
+          : undefined);
+      if (boundTool !== undefined) {
+        const candidateFingerprint = await computeToolFingerprint(boundTool);
+        if (candidateFingerprint !== task.toolFingerprint) {
+          throw new Error(
+            `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — use the owning tool's completion methods.`,
+          );
+        }
+      }
+    }
 
-    const envelope = buildResumeEnvelope(entry, task, request.tools);
+    const envelope = await buildResumeEnvelope(entry, task, request.tools);
 
     envelopes.push(buildTaskResultMessage(envelope));
     // Persist the entry's real terminal status. 'expired' / 'timed_out'
@@ -333,11 +362,11 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
  * tool is available; error entries carry the caller's refined status
  * (default `'failed'`).
  */
-function buildResumeEnvelope(
+async function buildResumeEnvelope(
   entry: ResumeToolResultEntry,
   task: PendingAsyncTool,
   tools: readonly Tool[] | undefined,
-): ToolTaskResultEnvelope {
+): Promise<ToolTaskResultEnvelope> {
   if ('output' in entry && entry.error === undefined) {
     const tool = tools?.find((t) => isClientTool(t) && t.function.name === task.name);
     // Fail closed: when a tools list was supplied but the owning tool is
@@ -347,6 +376,14 @@ function buildResumeEnvelope(
       throw new Error(
         `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", which is not in the supplied tools list — its output cannot be validated. Include the tool, or omit \`tools\` to skip validation explicitly.`,
       );
+    }
+    if (tool !== undefined && task.toolFingerprint !== undefined) {
+      const candidateFingerprint = await computeToolFingerprint(tool);
+      if (candidateFingerprint !== task.toolFingerprint) {
+        throw new Error(
+          `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — its output cannot be validated against a substitute tool.`,
+        );
+      }
     }
     let output = entry.output;
     if (tool && isUnifiedTool(tool) && tool.function.outputSchema !== undefined) {
