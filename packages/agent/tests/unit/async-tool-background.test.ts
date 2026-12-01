@@ -609,4 +609,195 @@ describe('tool.background — placeholder & delivery', () => {
       },
     ]);
   });
+
+  it('enforces timeoutMs < graceMs immediately during the grace window for signal-aware callbacks', async () => {
+    let observedAbort = false;
+    let completedPastTimeout = false;
+    const shortTimeout = tool({
+      name: 'short_timeout_bg',
+      lifecycle: 'background',
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      // Default graceMs is 250ms; timeoutMs is shorter than graceMs.
+      timeoutMs: 30,
+      run: async (_params, ctx) => {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            completedPastTimeout = true;
+            resolve();
+          }, 150);
+          ctx.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              observedAbort = true;
+              reject(ctx.signal.reason ?? new Error('aborted'));
+            },
+            {
+              once: true,
+            },
+          );
+        });
+        return {
+          ok: true,
+        };
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_t1', 'short_timeout_bg', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'handled timeout'),
+        ]),
+      });
+
+    const text = await callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        shortTimeout,
+      ] as const,
+    }).getText();
+
+    expect(text).toBe('handled timeout');
+    expect(observedAbort).toBe(true);
+    expect(completedPastTimeout).toBe(false);
+
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const outputItem = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_t1',
+    );
+    expect(outputItem?.output).toContain('timed out after 30ms');
+  });
+
+  it('enforces timeoutMs < graceMs even when the background callback ignores ctx.signal', async () => {
+    let seenSignal: AbortSignal | undefined;
+    const unresponsive = tool({
+      name: 'unresponsive_bg',
+      lifecycle: 'background',
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      graceMs: 500,
+      timeoutMs: 30,
+      run: async (_params, ctx) => {
+        seenSignal = ctx.signal;
+        return new Promise<{
+          ok: boolean;
+        }>(() => {
+          // Intentionally ignores ctx.signal and never settles.
+        });
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_t2', 'unresponsive_bg', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'recovered'),
+        ]),
+      });
+
+    const text = await callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        unresponsive,
+      ] as const,
+    }).getText();
+
+    expect(text).toBe('recovered');
+    expect(seenSignal?.aborted).toBe(true);
+
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const outputItem = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_t2',
+    );
+    expect(outputItem?.output).toContain('timed out after 30ms');
+  });
+
+  it('allows background tool with timeoutMs > graceMs to transition to pending and complete', async () => {
+    const slow = tool({
+      name: 'slow_within_timeout',
+      lifecycle: 'background',
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      graceMs: 15,
+      timeoutMs: 500,
+      run: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return {
+          ok: true,
+        };
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_t3', 'slow_within_timeout', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'waiting'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_3', [
+          messageItem('msg_2', 'finished'),
+        ]),
+      });
+
+    const text = await callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        slow,
+      ] as const,
+      asyncTools: {
+        drainTimeoutMs: 2_000,
+      },
+    }).getText();
+
+    expect(text).toBe('finished');
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const placeholder = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_t3',
+    );
+    expect(placeholder?.output).toContain('"status":"pending"');
+  });
 });

@@ -58,11 +58,28 @@ interface InvokeToolArgs {
   options: WrapToolOptions;
   mcpName: string;
   args: Record<string, unknown>;
+  signal?: AbortSignal | undefined;
   onprogress?: (progress: Progress) => void;
 }
 
+function composeToolSignal(
+  wrapperSignal: AbortSignal | undefined,
+  executionSignal: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (wrapperSignal !== undefined && executionSignal !== undefined) {
+    return wrapperSignal === executionSignal
+      ? wrapperSignal
+      : AbortSignal.any([
+          wrapperSignal,
+          executionSignal,
+        ]);
+  }
+  return executionSignal ?? wrapperSignal;
+}
+
 async function invokeTool(invokeArgs: InvokeToolArgs): Promise<unknown> {
-  const { options, mcpName, args, onprogress } = invokeArgs;
+  const { options, mcpName, args, signal: executionSignal, onprogress } = invokeArgs;
+  const signal = composeToolSignal(options.signal, executionSignal);
   // SDK v2 signature is `callTool(params, options)` — v1's middle result-schema
   // argument is gone. Passing three args here would silently drop `signal` and
   // `onprogress` into an unread slot, killing cancellation and progress.
@@ -72,8 +89,8 @@ async function invokeTool(invokeArgs: InvokeToolArgs): Promise<unknown> {
       arguments: args,
     },
     {
-      ...(options.signal !== undefined && {
-        signal: options.signal,
+      ...(signal !== undefined && {
+        signal,
       }),
       ...(onprogress !== undefined && {
         onprogress,
@@ -138,7 +155,7 @@ export function wrapMcpTool(def: McpToolDef, options: WrapToolOptions): McpBrand
         inputSchema,
         eventSchema: progressEventSchema,
         outputSchema: outputSchema ?? z.unknown(),
-        execute: async function* (args: Record<string, unknown>) {
+        execute: async function* (args: Record<string, unknown>, ctx) {
           const queue: Array<z.infer<typeof progressEventSchema>> = [];
           let notify: (() => void) | undefined;
           const onprogress = (p: Progress): void => {
@@ -159,6 +176,7 @@ export function wrapMcpTool(def: McpToolDef, options: WrapToolOptions): McpBrand
             options,
             mcpName: def.name,
             args,
+            signal: ctx?.signal,
             onprogress,
           });
           let done = false;
@@ -200,11 +218,12 @@ export function wrapMcpTool(def: McpToolDef, options: WrapToolOptions): McpBrand
       ...(outputSchema !== undefined && {
         outputSchema,
       }),
-      execute: (args: Record<string, unknown>) =>
+      execute: (args: Record<string, unknown>, ctx) =>
         invokeTool({
           options,
           mcpName: def.name,
           args,
+          signal: ctx?.signal,
         }),
     }),
     markOptions,
