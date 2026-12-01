@@ -3075,6 +3075,90 @@ export class ModelResult<
   }
 
   /**
+   * Execute a single tool call with its per-call abort signal and deadline,
+   * returning an `UnsentToolResult` (or `null` when a HITL tool pauses).
+   * Shared by the auto-approve and approval-resume paths.
+   */
+  private async executeToolForUnsentResult(
+    tool: Tool,
+    toolCall: ParsedToolCall<TTools[number]>,
+    turnContext: TurnContext,
+    runPreToolUse: boolean,
+  ): Promise<UnsentToolResult<TTools> | null> {
+    const callId = toolCall.id;
+    const toolName = String(toolCall.name);
+    const { controller, signal, timeoutMs } = this.composeToolSignal(toolName, callId);
+    const runBinding = this.createRunBinding(callId);
+    try {
+      const executionPromise = this.runToolWithHooks(
+        tool,
+        toolCall as ParsedToolCall<Tool>,
+        turnContext,
+        undefined,
+        {
+          signal,
+          callId,
+          ...(this.currentState?.id !== undefined && {
+            conversationId: this.currentState.id,
+          }),
+          client: this.options.client,
+          runExtras: buildRunExtras(tool, runBinding),
+        },
+        runPreToolUse,
+      );
+
+      const hookOutcome = await this.raceToolDeadline(
+        executionPromise,
+        toolName,
+        timeoutMs,
+        controller,
+      );
+
+      if (hookOutcome === 'timeout') {
+        const message = `Tool "${toolCall.name}" timed out after ${timeoutMs}ms`;
+        this.broadcastToolResult(callId, toolName, isMcpTool(tool) ? 'mcp' : 'client', {
+          error: message,
+        } as InferToolOutputsUnion<TTools>);
+        return createRejectedResult(callId, toolName, message);
+      }
+
+      if (hookOutcome.type === 'parse_error') {
+        this.broadcastToolResult(callId, toolName, isMcpTool(tool) ? 'mcp' : 'client', {
+          error: hookOutcome.errorMessage,
+        } as InferToolOutputsUnion<TTools>);
+        return createRejectedResult(callId, toolName, hookOutcome.errorMessage);
+      }
+
+      if (hookOutcome.type === 'hook_blocked') {
+        return createRejectedResult(callId, toolName, hookOutcome.reason);
+      }
+
+      const result = hookOutcome.result;
+      if (result === null) {
+        return null;
+      }
+
+      if (isAsyncToolInvocation(result)) {
+        return await this.settleAsyncInvocationAsUnsent(toolCall, result, {
+          timeoutMs,
+          controller,
+        });
+      }
+
+      if (result.error) {
+        return createRejectedResult(callId, toolName, result.error.message);
+      }
+      return createUnsentResult(
+        callId,
+        toolName,
+        await this.unsentModelOutput(toolCall as ParsedToolCall<Tool>, result.result),
+      );
+    } finally {
+      this.inflightToolControllers.delete(callId);
+    }
+  }
+
+  /**
    * Execute tools that can auto-execute (don't require approval) in parallel.
    *
    * @param toolCalls - The tool calls to execute
@@ -3090,80 +3174,10 @@ export class ModelResult<
       if (!tool || !isAutoResolvableTool(tool)) {
         return null;
       }
-
       // Route through runToolWithHooks so PreToolUse/PostToolUse fire even on
       // the auto-approve path. `runToolWithHooks` also fails closed on raw
       // JSON-parse failures so hooks never see a malformed payload.
-      const { controller, signal, timeoutMs } = this.composeToolSignal(String(tc.name), tc.id);
-      const runBinding = this.createRunBinding(tc.id);
-      try {
-        const executionPromise = this.runToolWithHooks(
-          tool,
-          tc as ParsedToolCall<Tool>,
-          turnContext,
-          undefined,
-          {
-            signal,
-            callId: tc.id,
-            ...(this.currentState?.id !== undefined && {
-              conversationId: this.currentState.id,
-            }),
-            client: this.options.client,
-            runExtras: buildRunExtras(tool, runBinding),
-          },
-        );
-
-        const hookOutcome = await this.raceToolDeadline(
-          executionPromise,
-          String(tc.name),
-          timeoutMs,
-          controller,
-        );
-
-        if (hookOutcome === 'timeout') {
-          const message = `Tool "${tc.name}" timed out after ${timeoutMs}ms`;
-          this.broadcastToolResult(tc.id, String(tc.name), isMcpTool(tool) ? 'mcp' : 'client', {
-            error: message,
-          } as InferToolOutputsUnion<TTools>);
-          return createRejectedResult(tc.id, String(tc.name), message);
-        }
-
-        if (hookOutcome.type === 'parse_error') {
-          this.broadcastToolResult(tc.id, String(tc.name), isMcpTool(tool) ? 'mcp' : 'client', {
-            error: hookOutcome.errorMessage,
-          } as InferToolOutputsUnion<TTools>);
-          return createRejectedResult(tc.id, String(tc.name), hookOutcome.errorMessage);
-        }
-
-        if (hookOutcome.type === 'hook_blocked') {
-          return createRejectedResult(tc.id, String(tc.name), hookOutcome.reason);
-        }
-
-        const result = hookOutcome.result;
-
-        if (result === null) {
-          // HITL tool paused — no unsent result for this call in this round
-          return null;
-        }
-
-        if (isAsyncToolInvocation(result)) {
-          return await this.settleAsyncInvocationAsUnsent(tc, result, {
-            timeoutMs,
-            controller,
-          });
-        }
-
-        if (result.error) {
-          return createRejectedResult(tc.id, String(tc.name), result.error.message);
-        }
-        return createUnsentResult(
-          tc.id,
-          String(tc.name),
-          await this.unsentModelOutput(tc as ParsedToolCall<Tool>, result.result),
-        );
-      } finally {
-        this.inflightToolControllers.delete(tc.id);
-      }
+      return this.executeToolForUnsentResult(tool, tc, turnContext, true);
     });
 
     const settledResults = await Promise.allSettled(toolCallPromises);
@@ -4328,83 +4342,14 @@ export class ModelResult<
     // starts — independent of graceMs — so timeoutMs < graceMs (including the
     // default 250ms graceMs) still aborts ctx.signal and settles on time.
     const graceMs = invocation.graceMs;
-    const timeoutMs = value.timeoutMs;
     if (graceMs > 0) {
-      // Both timers are cleared as soon as the race settles (same discipline
-      // as raceToolDeadline) — they are unref'd, but leaked timers are still
-      // leaked timers.
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-      const raceParticipants: Array<
-        Promise<
-          | {
-              outcome: 'ok';
-              result: unknown;
-            }
-          | {
-              outcome: 'error';
-              error: unknown;
-            }
-          | 'pending'
-        >
-      > = [
-        work.then(
-          (result) => ({
-            outcome: 'ok' as const,
-            result,
-          }),
-          (error: unknown) => ({
-            outcome: 'error' as const,
-            error,
-          }),
-        ),
-        new Promise<'pending'>((resolve) => {
-          graceTimer = setTimeout(() => resolve('pending'), graceMs);
-          if (
-            typeof graceTimer === 'object' &&
-            'unref' in graceTimer &&
-            typeof graceTimer.unref === 'function'
-          ) {
-            graceTimer.unref();
-          }
-        }),
-      ];
-      if (timeoutMs !== undefined && timeoutMs > 0) {
-        raceParticipants.push(
-          new Promise<{
-            outcome: 'error';
-            error: Error;
-          }>((resolve) => {
-            timeoutTimer = setTimeout(() => {
-              const timeoutError = Object.assign(
-                new Error(`Tool "${toolCall.name}" timed out after ${timeoutMs}ms`),
-                {
-                  code: 'tool_timeout',
-                },
-              );
-              controller.abort(timeoutError);
-              resolve({
-                outcome: 'error' as const,
-                error: timeoutError,
-              });
-            }, timeoutMs);
-            if (
-              typeof timeoutTimer === 'object' &&
-              'unref' in timeoutTimer &&
-              typeof timeoutTimer.unref === 'function'
-            ) {
-              timeoutTimer.unref();
-            }
-          }),
-        );
-      }
-      const settled = await Promise.race(raceParticipants);
-      if (graceTimer !== undefined) {
-        clearTimeout(graceTimer);
-      }
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-      }
+      const settled = await this.raceBackgroundGraceWindow(
+        work,
+        String(toolCall.name),
+        graceMs,
+        value.timeoutMs,
+        controller,
+      );
 
       if (settled !== 'pending') {
         // Settled in-window: behave exactly like a regular tool. The call
@@ -4560,6 +4505,99 @@ export class ModelResult<
       },
       task: () => task,
     };
+  }
+
+  /**
+   * Race background work against both the grace window and (when configured)
+   * the per-tool timeout deadline. Clears both timers as soon as any branch
+   * settles so handoff to `AsyncToolRegistry.trackBackground` leaves no
+   * duplicate or leaked timer.
+   */
+  private async raceBackgroundGraceWindow(
+    work: Promise<unknown>,
+    toolName: string,
+    graceMs: number,
+    timeoutMs: number | undefined,
+    controller: AbortController,
+  ): Promise<
+    | {
+        outcome: 'ok';
+        result: unknown;
+      }
+    | {
+        outcome: 'error';
+        error: unknown;
+      }
+    | 'pending'
+  > {
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const unrefTimer = (timer: ReturnType<typeof setTimeout>): void => {
+      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    };
+    const participants: Array<
+      Promise<
+        | {
+            outcome: 'ok';
+            result: unknown;
+          }
+        | {
+            outcome: 'error';
+            error: unknown;
+          }
+        | 'pending'
+      >
+    > = [
+      work.then(
+        (result) => ({
+          outcome: 'ok' as const,
+          result,
+        }),
+        (error: unknown) => ({
+          outcome: 'error' as const,
+          error,
+        }),
+      ),
+      new Promise<'pending'>((resolve) => {
+        graceTimer = setTimeout(() => resolve('pending'), graceMs);
+        unrefTimer(graceTimer);
+      }),
+    ];
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      participants.push(
+        new Promise<{
+          outcome: 'error';
+          error: Error;
+        }>((resolve) => {
+          timeoutTimer = setTimeout(() => {
+            const timeoutError = Object.assign(
+              new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`),
+              {
+                code: 'tool_timeout',
+              },
+            );
+            controller.abort(timeoutError);
+            resolve({
+              outcome: 'error' as const,
+              error: timeoutError,
+            });
+          }, timeoutMs);
+          unrefTimer(timeoutTimer);
+        }),
+      );
+    }
+    try {
+      return await Promise.race(participants);
+    } finally {
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+      }
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+      }
+    }
   }
 
   /**
@@ -6259,111 +6297,19 @@ export class ModelResult<
         }
       }
 
-      const { controller, signal, timeoutMs } = this.composeToolSignal(
-        String(toolCall.name),
-        callId,
+      const unsent = await this.executeToolForUnsentResult(
+        tool,
+        toolCall as ParsedToolCall<TTools[number]>,
+        turnContext,
+        false,
       );
-      const runBinding = this.createRunBinding(callId);
-      try {
-        const executionPromise = this.runToolWithHooks(
-          tool,
-          toolCall as ParsedToolCall<Tool>,
-          turnContext,
-          undefined,
-          {
-            signal,
-            callId,
-            ...(this.currentState?.id !== undefined && {
-              conversationId: this.currentState.id,
-            }),
-            client: this.options.client,
-            runExtras: buildRunExtras(tool, runBinding),
-          },
-          false,
-        );
-
-        const hookOutcome = await this.raceToolDeadline(
-          executionPromise,
-          String(toolCall.name),
-          timeoutMs,
-          controller,
-        );
-
-        if (hookOutcome === 'timeout') {
-          const message = `Tool "${toolCall.name}" timed out after ${timeoutMs}ms`;
-          this.broadcastToolResult(
-            callId,
-            String(toolCall.name),
-            this.toolSourceByName(String(toolCall.name)),
-            {
-              error: message,
-            } as InferToolOutputsUnion<TTools>,
-          );
-          unsentResults.push(createRejectedResult(callId, String(toolCall.name), message));
-          continue;
-        }
-
-        if (hookOutcome.type === 'parse_error') {
-          this.broadcastToolResult(
-            callId,
-            String(toolCall.name),
-            this.toolSourceByName(String(toolCall.name)),
-            {
-              error: hookOutcome.errorMessage,
-            } as InferToolOutputsUnion<TTools>,
-          );
-          unsentResults.push(
-            createRejectedResult(callId, String(toolCall.name), hookOutcome.errorMessage),
-          );
-          continue;
-        }
-
-        if (hookOutcome.type === 'hook_blocked') {
-          unsentResults.push(
-            createRejectedResult(callId, String(toolCall.name), hookOutcome.reason),
-          );
-          continue;
-        }
-
-        const result = hookOutcome.result;
-
-        if (result === null) {
-          // HITL tool paused on approval — keep the call visible to the caller
-          // via pendingToolCalls (status becomes 'awaiting_hitl' below).
-          hitlPausedIds.add(callId);
-          continue;
-        }
-
-        if (isAsyncToolInvocation(result)) {
-          unsentResults.push(
-            await this.settleAsyncInvocationAsUnsent(
-              toolCall as ParsedToolCall<TTools[number]>,
-              result,
-              {
-                timeoutMs,
-                controller,
-              },
-            ),
-          );
-          continue;
-        }
-
-        if (result.error) {
-          unsentResults.push(
-            createRejectedResult(callId, String(toolCall.name), result.error.message),
-          );
-        } else {
-          unsentResults.push(
-            createUnsentResult(
-              callId,
-              String(toolCall.name),
-              await this.unsentModelOutput(toolCall as ParsedToolCall<Tool>, result.result),
-            ),
-          );
-        }
-      } finally {
-        this.inflightToolControllers.delete(callId);
+      if (unsent === null) {
+        // HITL tool paused on approval — keep the call visible to the caller
+        // via pendingToolCalls (status becomes 'awaiting_hitl' below).
+        hitlPausedIds.add(callId);
+        continue;
       }
+      unsentResults.push(unsent);
     }
 
     // Process rejections
