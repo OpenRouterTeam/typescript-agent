@@ -326,6 +326,22 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
   );
 }
 
+async function assertToolFingerprintMatch(
+  task: PendingAsyncTool,
+  tool: Tool,
+  reason: string,
+): Promise<void> {
+  if (task.toolFingerprint === undefined) {
+    return;
+  }
+  const candidateFingerprint = await computeToolFingerprint(tool);
+  if (candidateFingerprint !== task.toolFingerprint) {
+    throw new Error(
+      `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — ${reason}.`,
+    );
+  }
+}
+
 /**
  * Ownership guard: verify both tool name and schema fingerprint so a separate
  * tool definition with the same public name and a looser `outputSchema` cannot
@@ -347,23 +363,42 @@ async function assertTaskOwnership(
       `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", not "${expectedName}" — use the owning tool's completion methods (or the untyped resumeToolResults entry point).`,
     );
   }
-  if (task.toolFingerprint === undefined) {
-    return;
-  }
   const boundTool =
     expectTool ??
     (expectedName !== undefined
       ? tools?.find((t) => isClientTool(t) && t.function.name === expectedName)
       : undefined);
-  if (boundTool === undefined) {
-    return;
+  if (boundTool !== undefined) {
+    await assertToolFingerprintMatch(task, boundTool, "use the owning tool's completion methods");
   }
-  const candidateFingerprint = await computeToolFingerprint(boundTool);
-  if (candidateFingerprint !== task.toolFingerprint) {
+}
+
+async function validateResumedOutput(
+  output: unknown,
+  task: PendingAsyncTool,
+  tools: readonly Tool[] | undefined,
+): Promise<unknown> {
+  if (tools === undefined) {
+    return output;
+  }
+  const tool = tools.find((t) => isClientTool(t) && t.function.name === task.name);
+  // Fail closed: when a tools list was supplied but the owning tool is
+  // not in it, the caller expected validation — appending the output
+  // unvalidated would silently void that expectation.
+  if (tool === undefined) {
     throw new Error(
-      `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — use the owning tool's completion methods.`,
+      `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", which is not in the supplied tools list — its output cannot be validated. Include the tool, or omit \`tools\` to skip validation explicitly.`,
     );
   }
+  await assertToolFingerprintMatch(
+    task,
+    tool,
+    'its output cannot be validated against a substitute tool',
+  );
+  if (isUnifiedTool(tool) && tool.function.outputSchema !== undefined) {
+    return validateToolOutput(tool.function.outputSchema, output);
+  }
+  return output;
 }
 
 /**
@@ -378,34 +413,14 @@ async function buildResumeEnvelope(
   tools: readonly Tool[] | undefined,
 ): Promise<ToolTaskResultEnvelope> {
   if ('output' in entry && entry.error === undefined) {
-    const tool = tools?.find((t) => isClientTool(t) && t.function.name === task.name);
-    // Fail closed: when a tools list was supplied but the owning tool is
-    // not in it, the caller expected validation — appending the output
-    // unvalidated would silently void that expectation.
-    if (tools !== undefined && tool === undefined) {
-      throw new Error(
-        `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", which is not in the supplied tools list — its output cannot be validated. Include the tool, or omit \`tools\` to skip validation explicitly.`,
-      );
-    }
-    if (tool !== undefined && task.toolFingerprint !== undefined) {
-      const candidateFingerprint = await computeToolFingerprint(tool);
-      if (candidateFingerprint !== task.toolFingerprint) {
-        throw new Error(
-          `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — its output cannot be validated against a substitute tool.`,
-        );
-      }
-    }
-    let output = entry.output;
-    if (tool && isUnifiedTool(tool) && tool.function.outputSchema !== undefined) {
-      output = validateToolOutput(tool.function.outputSchema, output);
-    }
+    const result = await validateResumedOutput(entry.output, task, tools);
     return {
       type: 'tool_task_result',
       tool: task.name,
       taskId: task.taskId,
       callId: task.callId,
       status: 'completed',
-      result: output,
+      result,
     };
   }
   return {
