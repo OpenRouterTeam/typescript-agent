@@ -1,5 +1,11 @@
 # @openrouter/agent
 
+## 1.3.1
+
+### Patch Changes
+
+- [#179](https://github.com/OpenRouterTeam/typescript-agent/pull/179) [`5d3f772`](https://github.com/OpenRouterTeam/typescript-agent/commit/5d3f7724bdf9de6c79eef5f4dd90eea1d3edb550) Thanks [@alexb-openrouter](https://github.com/alexb-openrouter)! - Parse tool arguments through `inputSchema` before emitting `PreToolUse` (as well as `PermissionRequest`, `PostToolUse`, and `PostToolUseFailure`) so hooks inspect the same defaulted, coerced, and transformed values that `execute` receives, and support structured content-array user messages (`input_text` / `text` blocks and multimodal arrays) in `UserPromptSubmit`.
+
 ## 1.3.0
 
 ### Minor Changes
