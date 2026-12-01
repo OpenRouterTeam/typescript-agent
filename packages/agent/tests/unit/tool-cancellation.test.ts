@@ -1,9 +1,12 @@
+import type { Client } from '@modelcontextprotocol/client';
 import type { OpenRouterCore } from '@openrouter/sdk/core';
 import type * as models from '@openrouter/sdk/models';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { callModel } from '../../src/inner-loop/call-model.js';
+import type { ConversationState, StateAccessor } from '../../src/lib/conversation-state.js';
 import { tool } from '../../src/lib/tool.js';
+import { wrapMcpTool } from '../../src/mcp/tool-wrapper.js';
 
 const mockBetaResponsesSend = vi.hoisted(() => vi.fn());
 
@@ -592,5 +595,316 @@ describe('tool concurrency controls', () => {
     }).getResponse();
 
     expect(secondRan).toBe(true);
+  });
+
+  it('enforces per-tool timeoutMs and aborts ctx.signal when resuming an approved tool', async () => {
+    let savedState: ConversationState | null = null;
+    const state: StateAccessor = {
+      load: async () => savedState,
+      save: async (next) => {
+        savedState = next;
+      },
+    };
+
+    let seenSignal: AbortSignal | undefined;
+    const slowApproved = tool({
+      name: 'slow_approved',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      timeoutMs: 30,
+      execute: async (_params, ctx) => {
+        seenSignal = ctx?.signal;
+        return new Promise<{
+          ok: boolean;
+        }>((_resolve, reject) => {
+          ctx?.signal?.addEventListener(
+            'abort',
+            () => reject(ctx.signal.reason ?? new Error('aborted')),
+            {
+              once: true,
+            },
+          );
+        });
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_appr_1', 'slow_approved', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'timed out on resume'),
+        ]),
+      });
+
+    // Turn 1: pauses for approval
+    const first = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        slowApproved,
+      ] as const,
+      state,
+    });
+    const pending = await first.getPendingToolCalls();
+    expect(pending.map((p) => p.id)).toEqual([
+      'call_appr_1',
+    ]);
+
+    // Turn 2: approve and resume — per-tool timeoutMs must fire and abort ctx.signal
+    const resumed = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        slowApproved,
+      ] as const,
+      state,
+      approveToolCalls: [
+        'call_appr_1',
+      ],
+    });
+    const text = await resumed.getText();
+    expect(text).toBe('timed out on resume');
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(true);
+
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const outputItem = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_appr_1',
+    );
+    expect(outputItem?.output).toContain('timed out after 30ms');
+  });
+
+  it('enforces run-level toolTimeoutMs when resuming an approved tool without per-tool timeoutMs', async () => {
+    let savedState: ConversationState | null = null;
+    const state: StateAccessor = {
+      load: async () => savedState,
+      save: async (next) => {
+        savedState = next;
+      },
+    };
+
+    let seenSignal: AbortSignal | undefined;
+    const hangingApproved = tool({
+      name: 'hanging_approved',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: async (_params, ctx) => {
+        seenSignal = ctx?.signal;
+        return new Promise<{
+          ok: boolean;
+        }>(() => {
+          // Ignores ctx.signal and never settles
+        });
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_appr_2', 'hanging_approved', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'run timeout fired'),
+        ]),
+      });
+
+    const first = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        hangingApproved,
+      ] as const,
+      state,
+      toolTimeoutMs: 30,
+    });
+    expect((await first.getPendingToolCalls()).map((p) => p.id)).toEqual([
+      'call_appr_2',
+    ]);
+
+    const resumed = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        hangingApproved,
+      ] as const,
+      state,
+      toolTimeoutMs: 30,
+      approveToolCalls: [
+        'call_appr_2',
+      ],
+    });
+    const text = await resumed.getText();
+    expect(text).toBe('run timeout fired');
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(true);
+
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const outputItem = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_appr_2',
+    );
+    expect(outputItem?.output).toContain('timed out after 30ms');
+  });
+
+  it('enforces per-tool timeoutMs when resuming an approved background tool', async () => {
+    let savedState: ConversationState | null = null;
+    const state: StateAccessor = {
+      load: async () => savedState,
+      save: async (next) => {
+        savedState = next;
+      },
+    };
+
+    let seenSignal: AbortSignal | undefined;
+    const bgApproved = tool({
+      name: 'bg_approved',
+      lifecycle: 'background',
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      requireApproval: true,
+      timeoutMs: 30,
+      run: async (_params, ctx) => {
+        seenSignal = ctx.signal;
+        return new Promise<{
+          ok: boolean;
+        }>(() => {
+          // Never settles
+        });
+      },
+    });
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_appr_bg', 'bg_approved', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'bg approved timed out'),
+        ]),
+      });
+
+    const first = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        bgApproved,
+      ] as const,
+      state,
+    });
+    expect((await first.getPendingToolCalls()).map((p) => p.id)).toEqual([
+      'call_appr_bg',
+    ]);
+
+    const resumed = callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        bgApproved,
+      ] as const,
+      state,
+      approveToolCalls: [
+        'call_appr_bg',
+      ],
+    });
+    const text = await resumed.getText();
+    expect(text).toBe('bg approved timed out');
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(true);
+
+    const secondInput = mockBetaResponsesSend.mock.calls[1]?.[1]?.responsesRequest?.input as Array<{
+      type?: string;
+      callId?: string;
+      output?: string;
+    }>;
+    const outputItem = secondInput.find(
+      (item) => item.type === 'function_call_output' && item.callId === 'call_appr_bg',
+    );
+    expect(outputItem?.output).toContain('timed out after 30ms');
+  });
+
+  it('aborts the signal passed to MCP client.callTool when toolTimeoutMs fires', async () => {
+    let callToolSignal: AbortSignal | undefined;
+    const fakeMcpClient = {
+      callTool: (
+        _params: unknown,
+        opts?: {
+          signal?: AbortSignal;
+        },
+      ) => {
+        callToolSignal = opts?.signal;
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener(
+            'abort',
+            () => reject(opts.signal?.reason ?? new Error('aborted')),
+            {
+              once: true,
+            },
+          );
+        });
+      },
+    } as unknown as Client;
+
+    const wrapped = wrapMcpTool(
+      {
+        name: 'slow_mcp',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        client: fakeMcpClient,
+      },
+    );
+
+    mockBetaResponsesSend
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_1', [
+          functionCallItem('call_mcp_1', 'slow_mcp', '{}'),
+        ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: makeResponse('resp_2', [
+          messageItem('msg_1', 'mcp timed out'),
+        ]),
+      });
+
+    const text = await callModel(client, {
+      model: 'test-model',
+      input: 'go',
+      tools: [
+        wrapped,
+      ] as const,
+      toolTimeoutMs: 30,
+    }).getText();
+
+    expect(text).toBe('mcp timed out');
+    expect(callToolSignal).toBeInstanceOf(AbortSignal);
+    expect(callToolSignal?.aborted).toBe(true);
   });
 });
