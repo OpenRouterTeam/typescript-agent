@@ -243,37 +243,7 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
       continue; // already settled and the caller asked to ignore it
     }
 
-    // Ownership guard: a taskId is an external identifier handed to
-    // third-party systems — a lower-trust webhook must not be able to
-    // settle a DIFFERENT tool's task through a tool-bound completion
-    // method (confused deputy; it would also skip that tool's
-    // outputSchema validation). Check both tool name and schema fingerprint
-    // so a separate tool definition with the same public name and a looser
-    // outputSchema cannot substitute its own schema.
-    const expectedToolName =
-      request.expectTool && isClientTool(request.expectTool)
-        ? request.expectTool.function.name
-        : request.expectToolName;
-    if (expectedToolName !== undefined && task.name !== expectedToolName) {
-      throw new Error(
-        `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", not "${expectedToolName}" — use the owning tool's completion methods (or the untyped resumeToolResults entry point).`,
-      );
-    }
-    if (task.toolFingerprint !== undefined) {
-      const boundTool =
-        request.expectTool ??
-        (expectedToolName !== undefined
-          ? request.tools?.find((t) => isClientTool(t) && t.function.name === expectedToolName)
-          : undefined);
-      if (boundTool !== undefined) {
-        const candidateFingerprint = await computeToolFingerprint(boundTool);
-        if (candidateFingerprint !== task.toolFingerprint) {
-          throw new Error(
-            `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — use the owning tool's completion methods.`,
-          );
-        }
-      }
-    }
+    await assertTaskOwnership(task, request);
 
     const envelope = await buildResumeEnvelope(entry, task, request.tools);
 
@@ -354,6 +324,46 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
     },
     options,
   );
+}
+
+/**
+ * Ownership guard: verify both tool name and schema fingerprint so a separate
+ * tool definition with the same public name and a looser `outputSchema` cannot
+ * settle another tool's pending task.
+ */
+async function assertTaskOwnership(
+  task: PendingAsyncTool,
+  request: {
+    expectTool?: Tool;
+    expectToolName?: string;
+    tools?: readonly Tool[];
+  },
+): Promise<void> {
+  const { expectTool, expectToolName, tools } = request;
+  const expectedName =
+    expectTool && isClientTool(expectTool) ? expectTool.function.name : expectToolName;
+  if (expectedName !== undefined && task.name !== expectedName) {
+    throw new Error(
+      `resumeToolResults: task "${task.taskId}" belongs to tool "${task.name}", not "${expectedName}" — use the owning tool's completion methods (or the untyped resumeToolResults entry point).`,
+    );
+  }
+  if (task.toolFingerprint === undefined) {
+    return;
+  }
+  const boundTool =
+    expectTool ??
+    (expectedName !== undefined
+      ? tools?.find((t) => isClientTool(t) && t.function.name === expectedName)
+      : undefined);
+  if (boundTool === undefined) {
+    return;
+  }
+  const candidateFingerprint = await computeToolFingerprint(boundTool);
+  if (candidateFingerprint !== task.toolFingerprint) {
+    throw new Error(
+      `resumeToolResults: task "${task.taskId}" belongs to a different "${task.name}" tool definition (schema mismatch) — use the owning tool's completion methods.`,
+    );
+  }
 }
 
 /**

@@ -110,6 +110,82 @@ export function convertZodToJsonSchema(zodSchema: $ZodType): Record<string, unkn
   return sanitizeJsonSchema(jsonSchema);
 }
 
+function getZodDef(schema: unknown): Record<string, unknown> | undefined {
+  if (typeof schema !== 'object' || schema === null) {
+    return undefined;
+  }
+  const def = (
+    schema as {
+      _zod?: {
+        def?: Record<string, unknown>;
+      };
+    }
+  )._zod?.def;
+  return def && typeof def === 'object' ? def : undefined;
+}
+
+function summarizeZodChecks(checks: unknown): unknown[] | undefined {
+  if (!Array.isArray(checks) || checks.length === 0) {
+    return undefined;
+  }
+  return checks.map((c) => {
+    const cDef = getZodDef(c);
+    return {
+      check: typeof cDef?.['check'] === 'string' ? cDef['check'] : 'unknown',
+      ...(typeof cDef?.['fn'] === 'function' && {
+        fn: cDef['fn'].toString(),
+      }),
+    };
+  });
+}
+
+function summarizeZodShape(shape: unknown, seen: Set<object>): Record<string, unknown> | undefined {
+  if (!shape || typeof shape !== 'object') {
+    return undefined;
+  }
+  const record = shape as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    sorted[key] = summarizeZodDef(record[key], seen);
+  }
+  return sorted;
+}
+
+const ZOD_CHILD_KEYS = [
+  'catchall',
+  'innerType',
+  'element',
+  'keyType',
+  'valueType',
+  'left',
+  'right',
+  'in',
+  'out',
+] as const;
+
+const ZOD_LIST_KEYS = [
+  'items',
+  'options',
+] as const;
+
+function attachZodChildren(
+  summary: Record<string, unknown>,
+  def: Record<string, unknown>,
+  seen: Set<object>,
+): void {
+  for (const key of ZOD_CHILD_KEYS) {
+    if (def[key] !== undefined) {
+      summary[key] = summarizeZodDef(def[key], seen);
+    }
+  }
+  for (const key of ZOD_LIST_KEYS) {
+    const list = def[key];
+    if (Array.isArray(list)) {
+      summary[key] = list.map((item) => summarizeZodDef(item, seen));
+    }
+  }
+}
+
 /**
  * Extract a deterministic structural summary of a Zod v4 schema's internal
  * definition so constraints that JSON Schema cannot represent (refinements,
@@ -118,83 +194,30 @@ export function convertZodToJsonSchema(zodSchema: $ZodType): Record<string, unkn
  * fingerprinting.
  */
 function summarizeZodDef(schema: unknown, seen = new Set<object>()): unknown {
-  if (typeof schema !== 'object' || schema === null) {
+  const def = getZodDef(schema);
+  if (!def || typeof schema !== 'object' || schema === null) {
     return null;
   }
   if (seen.has(schema)) {
     return '[circular]';
-  }
-  const zodBag = (
-    schema as {
-      _zod?: {
-        def?: Record<string, unknown>;
-      };
-    }
-  )._zod;
-  const def = zodBag?.def;
-  if (!def || typeof def !== 'object') {
-    return null;
   }
   seen.add(schema);
   try {
     const summary: Record<string, unknown> = {
       type: typeof def['type'] === 'string' ? def['type'] : 'unknown',
     };
-    const checks = def['checks'];
-    if (Array.isArray(checks) && checks.length > 0) {
-      summary['checks'] = checks.map((c) => {
-        const cDef = (
-          c as {
-            _zod?: {
-              def?: Record<string, unknown>;
-            };
-          }
-        )?._zod?.def;
-        return {
-          check: typeof cDef?.['check'] === 'string' ? cDef['check'] : 'unknown',
-          ...(typeof cDef?.['fn'] === 'function' && {
-            fn: cDef['fn'].toString(),
-          }),
-        };
-      });
+    const checks = summarizeZodChecks(def['checks']);
+    if (checks !== undefined) {
+      summary['checks'] = checks;
     }
     if (typeof def['transform'] === 'function') {
       summary['transform'] = def['transform'].toString();
     }
-    if (def['catchall'] !== undefined) {
-      summary['catchall'] = summarizeZodDef(def['catchall'], seen);
+    const shape = summarizeZodShape(def['shape'], seen);
+    if (shape !== undefined) {
+      summary['shape'] = shape;
     }
-    if (def['shape'] && typeof def['shape'] === 'object') {
-      const shape = def['shape'] as Record<string, unknown>;
-      const sortedShape: Record<string, unknown> = {};
-      for (const key of Object.keys(shape).sort()) {
-        sortedShape[key] = summarizeZodDef(shape[key], seen);
-      }
-      summary['shape'] = sortedShape;
-    }
-    for (const childKey of [
-      'innerType',
-      'element',
-      'keyType',
-      'valueType',
-      'left',
-      'right',
-      'in',
-      'out',
-    ] as const) {
-      if (def[childKey] !== undefined) {
-        summary[childKey] = summarizeZodDef(def[childKey], seen);
-      }
-    }
-    for (const listKey of [
-      'items',
-      'options',
-    ] as const) {
-      const list = def[listKey];
-      if (Array.isArray(list)) {
-        summary[listKey] = list.map((item) => summarizeZodDef(item, seen));
-      }
-    }
+    attachZodChildren(summary, def, seen);
     return summary;
   } finally {
     seen.delete(schema);
