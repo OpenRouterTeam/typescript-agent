@@ -2998,39 +2998,7 @@ export class ModelResult<
       }
     }
 
-    const registry = this.ensureAsyncToolRegistry();
-    const toolFingerprint = await computeToolFingerprint(tool);
-    const liveTask = registry.trackDeferred({
-      callId: tc.id,
-      taskId: invocation.taskId,
-      name: String(tc.name),
-      ...(toolFingerprint !== undefined && {
-        toolFingerprint,
-      }),
-      ...(invocation.pollAfterMs !== undefined && {
-        pollAfterMs: invocation.pollAfterMs,
-      }),
-      ...(invocation.expiresAt !== undefined && {
-        expiresAt: invocation.expiresAt,
-      }),
-    });
-    const task: PendingAsyncTool = {
-      callId: tc.id,
-      taskId: invocation.taskId,
-      name: String(tc.name),
-      ...(toolFingerprint !== undefined && {
-        toolFingerprint,
-      }),
-      mode: 'defer',
-      status: 'working',
-      startedAt: liveTask.startedAt,
-      ...(invocation.pollAfterMs !== undefined && {
-        pollAfterMs: invocation.pollAfterMs,
-      }),
-      ...(invocation.expiresAt !== undefined && {
-        expiresAt: invocation.expiresAt,
-      }),
-    };
+    const { pendingTask: task } = await this.registerDeferredTask(tc, tool, invocation);
     if (this.currentState) {
       this.currentState = updateState(this.currentState, {
         pendingAsyncTools: [
@@ -4180,6 +4148,56 @@ export class ModelResult<
    *
    * Deferred: emit the placeholder and report the task for the pause path.
    */
+  private async registerDeferredTask(
+    toolCall: {
+      id: string;
+      name: PropertyKey;
+    },
+    tool: Tool,
+    invocation: Extract<
+      AsyncToolInvocation,
+      {
+        asyncMode: 'defer';
+      }
+    >,
+  ): Promise<{
+    liveTask: ToolTask;
+    pendingTask: PendingAsyncTool;
+  }> {
+    const registry = this.ensureAsyncToolRegistry();
+    const toolFingerprint = await computeToolFingerprint(tool);
+    const optionalFields = {
+      ...(toolFingerprint !== undefined && {
+        toolFingerprint,
+      }),
+      ...(invocation.pollAfterMs !== undefined && {
+        pollAfterMs: invocation.pollAfterMs,
+      }),
+      ...(invocation.expiresAt !== undefined && {
+        expiresAt: invocation.expiresAt,
+      }),
+    };
+    const liveTask = registry.trackDeferred({
+      callId: toolCall.id,
+      taskId: invocation.taskId,
+      name: String(toolCall.name),
+      ...optionalFields,
+    });
+    const pendingTask: PendingAsyncTool = {
+      callId: toolCall.id,
+      taskId: invocation.taskId,
+      name: String(toolCall.name),
+      mode: 'defer',
+      status: 'working',
+      startedAt: liveTask.startedAt,
+      ...optionalFields,
+    };
+    return {
+      liveTask,
+      pendingTask,
+    };
+  }
+
   private async handleAsyncInvocation(value: {
     toolCall: ParsedToolCall<Tool>;
     tool: Tool;
@@ -4196,45 +4214,13 @@ export class ModelResult<
     const source = isMcpTool(tool) ? 'mcp' : 'client';
     const logLimits = isUnifiedTool(tool) ? tool.function.logLimits : undefined;
 
-    const toolFingerprint = await computeToolFingerprint(tool);
-
     if (invocation.asyncMode === 'defer') {
       const collision = this.rejectDuplicateTaskId(toolCall, invocation.taskId, source);
       if (collision) {
         return collision;
       }
-      const liveTask = registry.trackDeferred({
-        callId: toolCall.id,
-        taskId: invocation.taskId,
-        name: String(toolCall.name),
-        ...(toolFingerprint !== undefined && {
-          toolFingerprint,
-        }),
-        ...(invocation.expiresAt !== undefined && {
-          expiresAt: invocation.expiresAt,
-        }),
-        ...(invocation.pollAfterMs !== undefined && {
-          pollAfterMs: invocation.pollAfterMs,
-        }),
-      });
+      const { liveTask, pendingTask } = await this.registerDeferredTask(toolCall, tool, invocation);
       runBinding.bind(liveTask);
-      const task: PendingAsyncTool = {
-        callId: toolCall.id,
-        taskId: invocation.taskId,
-        name: String(toolCall.name),
-        ...(toolFingerprint !== undefined && {
-          toolFingerprint,
-        }),
-        mode: 'defer',
-        status: 'working',
-        startedAt: liveTask.startedAt,
-        ...(invocation.pollAfterMs !== undefined && {
-          pollAfterMs: invocation.pollAfterMs,
-        }),
-        ...(invocation.expiresAt !== undefined && {
-          expiresAt: invocation.expiresAt,
-        }),
-      };
       this.broadcastAsyncStarted(toolCall, 'defer', invocation.taskId, invocation.ack);
       return {
         output: this.buildPendingPlaceholder(
@@ -4243,7 +4229,7 @@ export class ModelResult<
           invocation.ack,
           invocation.pollAfterMs,
         ),
-        deferredTask: task,
+        deferredTask: pendingTask,
       };
     }
 
@@ -4251,6 +4237,7 @@ export class ModelResult<
     // held for the duration of the work (queue wait counts against the
     // task's own timeout tracked by the registry).
     const taskId = registry.generateTaskId();
+    const toolFingerprint = await computeToolFingerprint(tool);
     const liveTask = new ToolTask({
       taskId,
       callId: toolCall.id,
