@@ -43,6 +43,7 @@ function allowed(names: string[]): models.ResponsesRequest['toolChoice'] {
 function toolCallResponse(): models.OpenResponsesResult {
   return {
     id: 'resp_tool',
+    status: 'completed',
     output: [
       {
         type: 'function_call',
@@ -59,6 +60,7 @@ function toolCallResponse(): models.OpenResponsesResult {
 function textResponse(): models.OpenResponsesResult {
   return {
     id: 'resp_text',
+    status: 'completed',
     output: [
       {
         type: 'message',

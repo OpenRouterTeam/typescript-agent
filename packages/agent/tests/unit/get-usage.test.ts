@@ -60,6 +60,7 @@ function textResponse(id = 'resp_text', usage?: models.Usage | null): models.Ope
   return {
     id,
     model: 'test-model-v1',
+    status: 'completed',
     output: [
       {
         type: 'message',
@@ -94,6 +95,7 @@ function toolCallResponse(
   return {
     id,
     model: 'test-model-v1',
+    status: 'completed',
     output: [
       {
         type: 'function_call',

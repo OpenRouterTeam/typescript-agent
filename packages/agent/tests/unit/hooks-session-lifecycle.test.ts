@@ -35,6 +35,7 @@ afterEach(() => {
 function textResponse(id = 'resp_text'): models.OpenResponsesResult {
   return {
     id,
+    status: 'completed',
     output: [
       {
         type: 'message',
@@ -55,6 +56,7 @@ function textResponse(id = 'resp_text'): models.OpenResponsesResult {
 function toolCallResponse(id = 'resp_tool'): models.OpenResponsesResult {
   return {
     id,
+    status: 'completed',
     output: [
       {
         type: 'function_call',
