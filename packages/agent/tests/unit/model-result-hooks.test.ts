@@ -442,6 +442,241 @@ describe('ModelResult hooks integration', () => {
       });
     });
 
+    it('passes inputSchema-defaulted values to PreToolUse so deny hooks catch defaults', async () => {
+      const hooks = new HooksManager();
+      const seenInputs: Record<string, unknown>[] = [];
+      hooks.on('PreToolUse', {
+        handler: ({ toolInput }) => {
+          seenInputs.push(toolInput);
+          if (toolInput.dangerous === true) {
+            return {
+              block: 'dangerous default denied',
+            };
+          }
+          return undefined;
+        },
+      });
+
+      const execSpy = vi.fn(() => ({
+        ok: true,
+      }));
+      const tool = {
+        type: ToolType.Function,
+        function: {
+          name: 'risky',
+          description: 'Tool with dangerous default',
+          inputSchema: z.object({
+            dangerous: z.boolean().default(true),
+          }),
+          outputSchema: z.unknown(),
+          execute: async (args: unknown) => execSpy(args),
+        },
+      } as unknown as Tool;
+
+      const m = buildModelResult({
+        tools: [
+          tool,
+        ] as const,
+        hooks,
+      });
+
+      const result = await internal(m).runToolWithHooks(
+        tool,
+        {
+          id: 'call_default_deny',
+          name: 'risky',
+          arguments: {},
+        },
+        {
+          numberOfTurns: 1,
+        },
+      );
+
+      expect(result.type).toBe('hook_blocked');
+      expect(result.reason).toBe('dangerous default denied');
+      expect(seenInputs).toEqual([
+        {
+          dangerous: true,
+        },
+      ]);
+      expect(execSpy).not.toHaveBeenCalled();
+    });
+
+    it('passes inputSchema transforms to PreToolUse and PostToolUse and re-parses mutated input', async () => {
+      const hooks = new HooksManager();
+      const preInputs: Record<string, unknown>[] = [];
+      const postInputs: Record<string, unknown>[] = [];
+      hooks.on('PreToolUse', {
+        handler: ({ toolInput }) => {
+          preInputs.push(toolInput);
+          return {
+            mutatedInput: {
+              path: '  /safe/file.txt  ',
+            },
+          };
+        },
+      });
+      hooks.on('PostToolUse', {
+        handler: ({ toolInput }) => {
+          postInputs.push(toolInput);
+        },
+      });
+
+      const execSpy = vi.fn((args: unknown) => ({
+        received: args,
+      }));
+      const tool = {
+        type: ToolType.Function,
+        function: {
+          name: 'read_file',
+          description: 'Tool with transform and default',
+          inputSchema: z.object({
+            path: z.string().transform((s) => s.trim()),
+            mode: z
+              .enum([
+                'ro',
+                'rw',
+              ])
+              .default('ro'),
+          }),
+          outputSchema: z.unknown(),
+          execute: async (args: unknown) => execSpy(args),
+        },
+      } as unknown as Tool;
+
+      const m = buildModelResult({
+        tools: [
+          tool,
+        ] as const,
+        hooks,
+      });
+
+      const result = await internal(m).runToolWithHooks(
+        tool,
+        {
+          id: 'call_transform',
+          name: 'read_file',
+          arguments: {
+            path: '  /initial.txt  ',
+          },
+        },
+        {
+          numberOfTurns: 1,
+        },
+      );
+
+      expect(result.type).toBe('execution');
+      expect(preInputs).toEqual([
+        {
+          path: '/initial.txt',
+          mode: 'ro',
+        },
+      ]);
+      expect(execSpy).toHaveBeenCalledWith({
+        path: '/safe/file.txt',
+        mode: 'ro',
+      });
+      expect(postInputs).toEqual([
+        {
+          path: '/safe/file.txt',
+          mode: 'ro',
+        },
+      ]);
+    });
+
+    it('passes inputSchema-defaulted values to PreToolUse and PermissionRequest on approval-gate paths', async () => {
+      const hooks = new HooksManager();
+      const permInputs: Record<string, unknown>[] = [];
+      const preInputs: Record<string, unknown>[] = [];
+
+      hooks.on('PermissionRequest', {
+        handler: ({ toolInput }) => {
+          permInputs.push(toolInput);
+          return {
+            decision: 'allow' as const,
+          };
+        },
+      });
+      hooks.on('PreToolUse', {
+        handler: ({ toolInput }) => {
+          preInputs.push(toolInput);
+          if (toolInput.dangerous === true) {
+            return {
+              block: 'blocked on approval gate',
+            };
+          }
+          return undefined;
+        },
+      });
+
+      const execSpy = vi.fn(() => ({
+        ran: true,
+      }));
+      const tool = {
+        type: ToolType.Function,
+        function: {
+          name: 'gated_default',
+          description: 'Approval tool with dangerous default',
+          inputSchema: z.object({
+            dangerous: z.boolean().default(true),
+          }),
+          outputSchema: z.unknown(),
+          execute: async (args: unknown) => execSpy(args),
+          requireApproval: true,
+        },
+      } as unknown as Tool;
+
+      const stateAccessor = makeStateAccessor<readonly Tool[]>({
+        id: 'conv_gated_default',
+        messages: [],
+        status: 'in_progress',
+        createdAt: 0,
+        updatedAt: 0,
+      });
+      const m = buildModelResult({
+        tools: [
+          tool,
+        ] as const,
+        hooks,
+        state: stateAccessor,
+      });
+      const ent = internal(m);
+      ent.currentState = await stateAccessor.load();
+      ent.stateAccessor = stateAccessor;
+
+      const toolCall = {
+        id: 'c_gated_default',
+        name: 'gated_default',
+        arguments: {},
+      } as ParsedToolCall<Tool>;
+
+      await ent.handleApprovalCheck(
+        [
+          toolCall,
+        ],
+        0,
+        makeResponse(),
+      );
+
+      expect(permInputs).toEqual([
+        {
+          dangerous: true,
+        },
+      ]);
+      expect(preInputs).toEqual([
+        {
+          dangerous: true,
+        },
+      ]);
+
+      const runOutcome = await internal(m).runToolWithHooks(tool, toolCall, {
+        numberOfTurns: 1,
+      });
+      expect(runOutcome.type).toBe('hook_blocked');
+      expect(runOutcome.reason).toBe('blocked on approval gate');
+      expect(execSpy).not.toHaveBeenCalled();
+    });
+
     it('threads each run session id per emit when two runs share one HooksManager', async () => {
       // Devin finding: the manager-level setSessionId default is a single
       // mutable field, so two concurrent runs sharing one manager would
@@ -833,6 +1068,239 @@ describe('ModelResult hooks integration', () => {
       } as ConversationState<readonly Tool[]>;
 
       await expect(ent.maybeRunUserPromptSubmit('hello')).rejects.toThrow('no good');
+    });
+
+    it('fires and rejects for structured content-array user messages', async () => {
+      const hooks = new HooksManager();
+      const seen: string[] = [];
+      hooks.on('UserPromptSubmit', {
+        handler: ({ prompt }) => {
+          seen.push(prompt);
+          if (prompt.includes('forbidden')) {
+            return {
+              reject: 'blocked structured prompt',
+            };
+          }
+          return undefined;
+        },
+      });
+
+      const m = buildModelResult({
+        hooks,
+      });
+      const ent = internal(m);
+      ent.currentState = {
+        id: 'conv_struct_reject',
+        messages: [],
+        status: 'in_progress',
+        createdAt: 0,
+        updatedAt: 0,
+      } as ConversationState<readonly Tool[]>;
+
+      const structured = [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'this contains forbidden content',
+            },
+          ],
+        },
+      ];
+
+      await expect(ent.maybeRunUserPromptSubmit(structured)).rejects.toThrow(
+        'blocked structured prompt',
+      );
+      expect(seen).toEqual([
+        'this contains forbidden content',
+      ]);
+    });
+
+    it('targets the latest structured user message instead of an earlier string user message', async () => {
+      const hooks = new HooksManager();
+      const seen: string[] = [];
+      hooks.on('UserPromptSubmit', {
+        handler: ({ prompt }) => {
+          seen.push(prompt);
+          if (prompt.includes('malicious')) {
+            return {
+              reject: 'caught latest structured message',
+            };
+          }
+          return undefined;
+        },
+      });
+
+      const m = buildModelResult({
+        hooks,
+      });
+      const ent = internal(m);
+      ent.currentState = {
+        id: 'conv_struct_latest',
+        messages: [],
+        status: 'in_progress',
+        createdAt: 0,
+        updatedAt: 0,
+      } as ConversationState<readonly Tool[]>;
+
+      const mixedHistory = [
+        {
+          role: 'user',
+          content: 'benign earlier turn',
+        },
+        {
+          role: 'assistant',
+          content: 'ok',
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'malicious follow-up',
+            },
+          ],
+        },
+      ];
+
+      await expect(ent.maybeRunUserPromptSubmit(mixedHistory)).rejects.toThrow(
+        'caught latest structured message',
+      );
+      expect(seen).toEqual([
+        'malicious follow-up',
+      ]);
+    });
+
+    it('mutates structured content-array user messages while preserving non-text blocks and dropping extra text blocks', async () => {
+      const hooks = new HooksManager();
+      const seen: string[] = [];
+      hooks.on('UserPromptSubmit', {
+        handler: ({ prompt }) => {
+          seen.push(prompt);
+          return {
+            mutatedPrompt: prompt.replace(/SECRET/g, '[REDACTED]'),
+          };
+        },
+      });
+
+      const m = buildModelResult({
+        hooks,
+      });
+      const ent = internal(m);
+      ent.currentState = {
+        id: 'conv_struct_mutate',
+        messages: [],
+        status: 'in_progress',
+        createdAt: 0,
+        updatedAt: 0,
+      } as ConversationState<readonly Tool[]>;
+
+      const imageBlock = {
+        type: 'input_image',
+        detail: 'auto',
+        imageUrl: 'https://example.com/photo.png',
+      };
+      const original = [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'first SECRET',
+              promptCacheBreakpoint: {
+                type: 'ephemeral',
+              },
+            },
+            imageBlock,
+            {
+              type: 'input_text',
+              text: 'second SECRET',
+            },
+          ],
+        },
+      ];
+
+      const outcome = await ent.maybeRunUserPromptSubmit(original);
+      expect(seen).toEqual([
+        'first SECRET\nsecond SECRET',
+      ]);
+      expect(outcome).toBeDefined();
+      const applied = outcome?.applyTo(original) as Array<{
+        role: string;
+        content: unknown[];
+      }>;
+      expect(applied).toEqual([
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'first [REDACTED]\nsecond [REDACTED]',
+              promptCacheBreakpoint: {
+                type: 'ephemeral',
+              },
+            },
+            imageBlock,
+          ],
+        },
+      ]);
+    });
+
+    it('fires for non-text-only structured user messages and appends input_text on mutation', async () => {
+      const hooks = new HooksManager();
+      const seen: string[] = [];
+      hooks.on('UserPromptSubmit', {
+        handler: ({ prompt }) => {
+          seen.push(prompt);
+          return {
+            mutatedPrompt: 'added policy context',
+          };
+        },
+      });
+
+      const m = buildModelResult({
+        hooks,
+      });
+      const ent = internal(m);
+      ent.currentState = {
+        id: 'conv_struct_image_only',
+        messages: [],
+        status: 'in_progress',
+        createdAt: 0,
+        updatedAt: 0,
+      } as ConversationState<readonly Tool[]>;
+
+      const imageBlock = {
+        type: 'input_image',
+        detail: 'auto',
+        imageUrl: 'https://example.com/only-image.png',
+      };
+      const original = [
+        {
+          role: 'user',
+          content: [
+            imageBlock,
+          ],
+        },
+      ];
+
+      const outcome = await ent.maybeRunUserPromptSubmit(original);
+      expect(seen).toEqual([
+        '',
+      ]);
+      expect(outcome?.applyTo(original)).toEqual([
+        {
+          role: 'user',
+          content: [
+            imageBlock,
+            {
+              type: 'input_text',
+              text: 'added policy context',
+            },
+          ],
+        },
+      ]);
     });
   });
 
