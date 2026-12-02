@@ -37,11 +37,21 @@ function fakeClient(recorded: RecordedCall[]): Client {
  * The wrapped tool is an OpenRouter tool envelope — the callable lives at
  * `.function.execute`, not on the object itself.
  */
-function asExecute(t: unknown): (args: Record<string, unknown>) => never {
+function asExecute(t: unknown): (
+  args: Record<string, unknown>,
+  ctx?: {
+    signal?: AbortSignal;
+  },
+) => never {
   return (
     t as {
       function: {
-        execute: (args: Record<string, unknown>) => never;
+        execute: (
+          args: Record<string, unknown>,
+          ctx?: {
+            signal?: AbortSignal;
+          },
+        ) => never;
       };
     }
   ).function.execute;
@@ -111,5 +121,115 @@ describe('callTool argument shape', () => {
         }
       | undefined;
     expect(typeof options?.onprogress).toBe('function');
+  });
+
+  it('forwards per-execution ctx.signal when wrapper signal is not set', async () => {
+    const recorded: RecordedCall[] = [];
+    const execController = new AbortController();
+    const t = wrapMcpTool(DEF, {
+      client: fakeClient(recorded),
+      emitProgress: false,
+    });
+
+    await asExecute(t)(
+      {},
+      {
+        signal: execController.signal,
+      },
+    );
+
+    const options = recorded[0]?.args[1] as
+      | {
+          signal?: AbortSignal;
+        }
+      | undefined;
+    expect(options?.signal).toBe(execController.signal);
+  });
+
+  it('composes wrapper options.signal and per-execution ctx.signal so either abort propagates', async () => {
+    const recorded: RecordedCall[] = [];
+    const wrapperController = new AbortController();
+    const execController = new AbortController();
+    const t = wrapMcpTool(DEF, {
+      client: fakeClient(recorded),
+      emitProgress: false,
+      signal: wrapperController.signal,
+    });
+
+    await asExecute(t)(
+      {},
+      {
+        signal: execController.signal,
+      },
+    );
+
+    const options = recorded[0]?.args[1] as
+      | {
+          signal?: AbortSignal;
+        }
+      | undefined;
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(options?.signal?.aborted).toBe(false);
+
+    execController.abort(new Error('tool timeout'));
+    expect(options?.signal?.aborted).toBe(true);
+
+    // Also verify aborting the wrapper signal propagates on a fresh call
+    const recorded2: RecordedCall[] = [];
+    const wrapperController2 = new AbortController();
+    const execController2 = new AbortController();
+    const t2 = wrapMcpTool(DEF, {
+      client: fakeClient(recorded2),
+      emitProgress: false,
+      signal: wrapperController2.signal,
+    });
+
+    await asExecute(t2)(
+      {},
+      {
+        signal: execController2.signal,
+      },
+    );
+
+    const options2 = recorded2[0]?.args[1] as
+      | {
+          signal?: AbortSignal;
+        }
+      | undefined;
+    expect(options2?.signal?.aborted).toBe(false);
+    wrapperController2.abort(new Error('wrapper closed'));
+    expect(options2?.signal?.aborted).toBe(true);
+  });
+
+  it('composes wrapper options.signal and per-execution ctx.signal for generator tools', async () => {
+    const recorded: RecordedCall[] = [];
+    const wrapperController = new AbortController();
+    const execController = new AbortController();
+    const t = wrapMcpTool(DEF, {
+      client: fakeClient(recorded),
+      emitProgress: true,
+      signal: wrapperController.signal,
+    });
+
+    const gen = asExecute(t)(
+      {},
+      {
+        signal: execController.signal,
+      },
+    ) as AsyncGenerator<unknown, unknown, unknown>;
+    while (!(await gen.next()).done) {
+      // discard progress events
+    }
+
+    const options = recorded[0]?.args[1] as
+      | {
+          signal?: AbortSignal;
+        }
+      | undefined;
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(options?.signal?.aborted).toBe(false);
+
+    execController.abort(new Error('tool timeout'));
+    expect(options?.signal?.aborted).toBe(true);
   });
 });

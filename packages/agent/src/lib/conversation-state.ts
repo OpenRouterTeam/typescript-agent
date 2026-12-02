@@ -516,12 +516,13 @@ export function extractTextFromResponse(response: models.OpenResponsesResult): s
 }
 
 /**
- * Extract tool calls from a response
+ * Extract tool calls from a completed response.
+ * Non-completed responses yield no tool calls.
  */
 export function extractToolCallsFromResponse<TTools extends readonly Tool[]>(
   response: models.OpenResponsesResult,
 ): ParsedToolCall<TTools[number]>[] {
-  if (!response.output) {
+  if (response.status !== 'completed' || !response.output) {
     return [];
   }
 

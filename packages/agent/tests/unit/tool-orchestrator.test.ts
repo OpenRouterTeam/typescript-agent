@@ -32,6 +32,7 @@ function functionCallItem(
 
 function responseWith(...items: unknown[]): models.OpenResponsesResult {
   return {
+    status: 'completed',
     output: items,
   } as unknown as models.OpenResponsesResult;
 }

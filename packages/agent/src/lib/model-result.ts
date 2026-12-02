@@ -345,9 +345,28 @@ function extractModelCallUsage(usage: models.Usage | null | undefined): ModelCal
   };
 }
 
+type UserTextContentPart = {
+  type: 'input_text' | 'text';
+  text: string;
+};
+
+/**
+ * Type guard for a text content block inside a structured user message
+ * (`{ type: 'input_text', text: string }` or `{ type: 'text', text: string }`).
+ */
+function isUserTextContentPart(value: unknown): value is UserTextContentPart {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const obj = value as {
+    type?: unknown;
+    text?: unknown;
+  };
+  return (obj.type === 'input_text' || obj.type === 'text') && typeof obj.text === 'string';
+}
+
 /**
  * Type guard for an input message with a user role and a string `content`.
- * These are the messages we can safely surface to UserPromptSubmit hooks.
  */
 function isUserStringMessage(value: unknown): value is {
   role: 'user';
@@ -364,12 +383,30 @@ function isUserStringMessage(value: unknown): value is {
 }
 
 /**
- * Find the index of the last user-role, string-content message in an input
- * array. Returns -1 when no such message exists.
+ * Type guard for an input message with a user role and an array `content`
+ * (e.g. `[{ type: 'input_text', text: '...' }, ...]`).
  */
-function findLatestUserStringIndex(arr: readonly unknown[]): number {
+function isUserStructuredMessage(value: unknown): value is {
+  role: 'user';
+  content: unknown[];
+} {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const obj = value as {
+    role?: unknown;
+    content?: unknown;
+  };
+  return obj.role === 'user' && Array.isArray(obj.content);
+}
+
+/**
+ * Find the index of the last user-role message (string or structured content
+ * array) in an input array. Returns -1 when no such message exists.
+ */
+function findLatestUserMessageIndex(arr: readonly unknown[]): number {
   for (let i = arr.length - 1; i >= 0; i--) {
-    if (isUserStringMessage(arr[i])) {
+    if (isUserStringMessage(arr[i]) || isUserStructuredMessage(arr[i])) {
       return i;
     }
   }
@@ -377,16 +414,62 @@ function findLatestUserStringIndex(arr: readonly unknown[]): number {
 }
 
 /**
+ * Extract the text content from a structured user message's content array.
+ * Multiple text blocks are joined with a newline so inspection hooks see all
+ * user-supplied text in the message.
+ */
+function extractTextFromContentArray(parts: readonly unknown[]): string {
+  const texts: string[] = [];
+  for (const part of parts) {
+    if (isUserTextContentPart(part)) {
+      texts.push(part.text);
+    }
+  }
+  return texts.join('\n');
+}
+
+/**
+ * Apply a mutated prompt string back into a structured user message's content
+ * array. Replaces the first text block with `mutated`, drops subsequent text
+ * blocks so unmutated text does not remain, and preserves non-text blocks
+ * (images, files, audio, video). When no text block existed, appends an
+ * `input_text` block carrying `mutated`.
+ */
+function applyMutatedToContentArray(parts: readonly unknown[], mutated: string): unknown[] {
+  let replaced = false;
+  const updated: unknown[] = [];
+  for (const part of parts) {
+    if (isUserTextContentPart(part)) {
+      if (!replaced) {
+        updated.push({
+          ...part,
+          text: mutated,
+        });
+        replaced = true;
+      }
+    } else {
+      updated.push(part);
+    }
+  }
+  if (!replaced) {
+    updated.push({
+      type: 'input_text',
+      text: mutated,
+    });
+  }
+  return updated;
+}
+
+/**
  * Extract a user-facing prompt string from an input (string or message array),
  * and return an applier that writes a mutated prompt back into the same shape.
  *
- * For structured inputs we look at the LAST user message with a string
- * content — this is the most common shape emitted by the SDK's own helpers
- * (`normalizeInputToArray`) and matches what a handler would reasonably
- * expect to mutate.
+ * For array inputs we look at the LAST user message, supporting both plain
+ * string `content` and structured content arrays (e.g. `input_text` blocks
+ * alongside multimodal parts).
  *
- * Returns `{ prompt: undefined }` when no usable prompt can be extracted; the
- * caller should skip the hook in that case.
+ * Returns `{ prompt: undefined }` when no user message is present; the caller
+ * should skip the hook in that case.
  */
 function extractPromptAndApplier(input: models.InputsUnion): {
   prompt: string | undefined;
@@ -400,7 +483,7 @@ function extractPromptAndApplier(input: models.InputsUnion): {
   }
 
   if (Array.isArray(input)) {
-    const targetIndex = findLatestUserStringIndex(input);
+    const targetIndex = findLatestUserMessageIndex(input);
 
     if (targetIndex === -1) {
       return {
@@ -410,7 +493,12 @@ function extractPromptAndApplier(input: models.InputsUnion): {
     }
 
     const target = input[targetIndex];
-    if (!isUserStringMessage(target)) {
+    let prompt: string | undefined;
+    if (isUserStringMessage(target)) {
+      prompt = target.content;
+    } else if (isUserStructuredMessage(target)) {
+      prompt = extractTextFromContentArray(target.content);
+    } else {
       return {
         prompt: undefined,
         applyMutated: (_mutated, original) => original ?? input,
@@ -418,13 +506,13 @@ function extractPromptAndApplier(input: models.InputsUnion): {
     }
 
     return {
-      prompt: target.content,
+      prompt,
       applyMutated: (mutated, original) => {
         // Re-derive the target index from the effective base array so an
         // arbitrary `original` shape lands the mutation in the correct slot
         // rather than the closed-over index from the initial extraction.
         const base = Array.isArray(original) ? original : input;
-        const idx = findLatestUserStringIndex(base);
+        const idx = findLatestUserMessageIndex(base);
         if (idx === -1) {
           return base;
         }
@@ -437,6 +525,11 @@ function extractPromptAndApplier(input: models.InputsUnion): {
             ...existing,
             content: mutated,
           };
+        } else if (isUserStructuredMessage(existing)) {
+          out[idx] = {
+            ...existing,
+            content: applyMutatedToContentArray(existing.content, mutated),
+          } as models.InputsUnion1;
         }
         return out;
       },
@@ -1581,11 +1674,12 @@ export class ModelResult<
     // Emit PreToolUse here only when the approval gate has not already done
     // so (for example, an approved call resumed from older persisted state).
     if (this.hooksManager && !prepared && runPreToolUse) {
-      // The hook payload coerces null/undefined arguments to {} for schema
-      // validation, but `effectiveToolCall.arguments` only changes when the
-      // chain reports an actual mutation (`emit.mutated`), so tools that
-      // legitimately distinguish "no args" from "empty args" are unaffected.
-      const originalToolInput = (toolCall.arguments ?? {}) as Record<string, unknown>;
+      // Parse through `inputSchema` so PreToolUse inspects the same defaulted,
+      // coerced, or transformed values that `executeTool` will receive.
+      // `effectiveToolCall.arguments` only changes when the chain reports an
+      // actual mutation (`emit.mutated`), preserving raw/null arguments on
+      // pass-through and letting `executeTool` re-parse mutated inputs.
+      const originalToolInput = this.resolveHookToolInput(tool, toolCall.arguments);
       const preResult = await this.hooksManager.emit(
         'PreToolUse',
         {
@@ -1651,12 +1745,13 @@ export class ModelResult<
     // that path stays uncovered and is documented on resumeToolResults.
     // Emit PostToolUse or PostToolUseFailure.
     if (this.hooksManager && result !== null && !isAsyncToolInvocation(result)) {
+      const postToolInput = this.resolveHookToolInput(tool, effectiveToolCall.arguments);
       if (result.error) {
         await this.hooksManager.emit(
           'PostToolUseFailure',
           {
             toolName: effectiveToolCall.name,
-            toolInput: (effectiveToolCall.arguments ?? {}) as Record<string, unknown>,
+            toolInput: postToolInput,
             error: result.error,
           },
           this.hookEmitContext(effectiveToolCall.name),
@@ -1666,7 +1761,7 @@ export class ModelResult<
           'PostToolUse',
           {
             toolName: effectiveToolCall.name,
-            toolInput: (effectiveToolCall.arguments ?? {}) as Record<string, unknown>,
+            toolInput: postToolInput,
             toolOutput: result.result,
             durationMs,
           },
@@ -2679,7 +2774,7 @@ export class ModelResult<
       'PermissionRequest',
       {
         toolName: toolCall.name,
-        toolInput: (toolCall.arguments ?? {}) as Record<string, unknown>,
+        toolInput: this.resolveHookToolInput(tool, toolCall.arguments),
         riskLevel,
       },
       this.hookEmitContext(toolCall.name),
@@ -2705,6 +2800,27 @@ export class ModelResult<
     };
   }
 
+  /**
+   * Parse `rawArguments` through the client tool's `inputSchema` when
+   * available so lifecycle hooks (PreToolUse, PostToolUse, PostToolUseFailure,
+   * PermissionRequest) inspect the same defaulted/coerced/transformed values
+   * that `executeTool` will pass to `execute`. Falls back to the raw arguments
+   * (coerced to `{}` when null/undefined) if validation fails or returns a
+   * non-record, allowing PreToolUse hooks to inspect or repair invalid input.
+   */
+  private resolveHookToolInput(
+    tool: Tool | undefined,
+    rawArguments: unknown,
+  ): Record<string, unknown> {
+    if (tool && isClientTool(tool)) {
+      const parsed = z4.safeParse(tool.function.inputSchema, rawArguments);
+      if (parsed.success && isRecord(parsed.data)) {
+        return parsed.data;
+      }
+    }
+    return (rawArguments ?? {}) as Record<string, unknown>;
+  }
+
   private async prepareToolCallForApproval(
     toolCall: ParsedToolCall<Tool>,
   ): Promise<ParsedToolCall<Tool>> {
@@ -2712,11 +2828,14 @@ export class ModelResult<
       return toolCall;
     }
 
+    const tool = this.options.tools?.find(
+      (candidate) => isClientTool(candidate) && candidate.function.name === toolCall.name,
+    );
     const preResult = await this.hooksManager.emit(
       'PreToolUse',
       {
         toolName: toolCall.name,
-        toolInput: (toolCall.arguments ?? {}) as Record<string, unknown>,
+        toolInput: this.resolveHookToolInput(tool, toolCall.arguments),
       },
       this.hookEmitContext(toolCall.name),
     );
@@ -2822,11 +2941,14 @@ export class ModelResult<
     if (!this.hooksManager) {
       return;
     }
+    const tool = this.options.tools?.find(
+      (candidate) => isClientTool(candidate) && candidate.function.name === toolCall.name,
+    );
     await this.hooksManager.emit(
       'PostToolUseFailure',
       {
         toolName: toolCall.name,
-        toolInput: (toolCall.arguments ?? {}) as Record<string, unknown>,
+        toolInput: this.resolveHookToolInput(tool, toolCall.arguments),
         error: new Error(reason),
       },
       this.hookEmitContext(toolCall.name),
@@ -2980,10 +3102,41 @@ export class ModelResult<
     tc: ParsedToolCall<TTools[number]>,
     tool: Tool,
     invocation: AsyncToolInvocation,
+    deadline?: {
+      timeoutMs: number | undefined;
+      controller: AbortController;
+    },
   ): Promise<UnsentToolResult<TTools>> {
     if (invocation.asyncMode === 'background') {
       try {
-        const result = await invocation.run();
+        const work = invocation.run();
+        if (deadline) {
+          work.catch(() => undefined);
+          const raced = await this.raceToolDeadline(
+            work,
+            String(tc.name),
+            deadline.timeoutMs,
+            deadline.controller,
+          );
+          if (raced === 'timeout') {
+            const message = `Tool "${tc.name}" timed out after ${deadline.timeoutMs}ms`;
+            this.broadcastToolResult(
+              tc.id,
+              String(tc.name),
+              this.toolSourceByName(String(tc.name)),
+              {
+                error: message,
+              } as InferToolOutputsUnion<TTools>,
+            );
+            return createRejectedResult(tc.id, String(tc.name), message);
+          }
+          return createUnsentResult(
+            tc.id,
+            String(tc.name),
+            await this.unsentModelOutput(tc as ParsedToolCall<Tool>, raced),
+          );
+        }
+        const result = await work;
         return createUnsentResult(
           tc.id,
           String(tc.name),
@@ -3021,6 +3174,90 @@ export class ModelResult<
   }
 
   /**
+   * Execute a single tool call with its per-call abort signal and deadline,
+   * returning an `UnsentToolResult` (or `null` when a HITL tool pauses).
+   * Shared by the auto-approve and approval-resume paths.
+   */
+  private async executeToolForUnsentResult(
+    tool: Tool,
+    toolCall: ParsedToolCall<TTools[number]>,
+    turnContext: TurnContext,
+    runPreToolUse: boolean,
+  ): Promise<UnsentToolResult<TTools> | null> {
+    const callId = toolCall.id;
+    const toolName = String(toolCall.name);
+    const { controller, signal, timeoutMs } = this.composeToolSignal(toolName, callId);
+    const runBinding = this.createRunBinding(callId);
+    try {
+      const executionPromise = this.runToolWithHooks(
+        tool,
+        toolCall as ParsedToolCall<Tool>,
+        turnContext,
+        undefined,
+        {
+          signal,
+          callId,
+          ...(this.currentState?.id !== undefined && {
+            conversationId: this.currentState.id,
+          }),
+          client: this.options.client,
+          runExtras: buildRunExtras(tool, runBinding),
+        },
+        runPreToolUse,
+      );
+
+      const hookOutcome = await this.raceToolDeadline(
+        executionPromise,
+        toolName,
+        timeoutMs,
+        controller,
+      );
+
+      if (hookOutcome === 'timeout') {
+        const message = `Tool "${toolCall.name}" timed out after ${timeoutMs}ms`;
+        this.broadcastToolResult(callId, toolName, isMcpTool(tool) ? 'mcp' : 'client', {
+          error: message,
+        } as InferToolOutputsUnion<TTools>);
+        return createRejectedResult(callId, toolName, message);
+      }
+
+      if (hookOutcome.type === 'parse_error') {
+        this.broadcastToolResult(callId, toolName, isMcpTool(tool) ? 'mcp' : 'client', {
+          error: hookOutcome.errorMessage,
+        } as InferToolOutputsUnion<TTools>);
+        return createRejectedResult(callId, toolName, hookOutcome.errorMessage);
+      }
+
+      if (hookOutcome.type === 'hook_blocked') {
+        return createRejectedResult(callId, toolName, hookOutcome.reason);
+      }
+
+      const result = hookOutcome.result;
+      if (result === null) {
+        return null;
+      }
+
+      if (isAsyncToolInvocation(result)) {
+        return await this.settleAsyncInvocationAsUnsent(toolCall, tool, result, {
+          timeoutMs,
+          controller,
+        });
+      }
+
+      if (result.error) {
+        return createRejectedResult(callId, toolName, result.error.message);
+      }
+      return createUnsentResult(
+        callId,
+        toolName,
+        await this.unsentModelOutput(toolCall as ParsedToolCall<Tool>, result.result),
+      );
+    } finally {
+      this.inflightToolControllers.delete(callId);
+    }
+  }
+
+  /**
    * Execute tools that can auto-execute (don't require approval) in parallel.
    *
    * @param toolCalls - The tool calls to execute
@@ -3036,46 +3273,10 @@ export class ModelResult<
       if (!tool || !isAutoResolvableTool(tool)) {
         return null;
       }
-
       // Route through runToolWithHooks so PreToolUse/PostToolUse fire even on
       // the auto-approve path. `runToolWithHooks` also fails closed on raw
       // JSON-parse failures so hooks never see a malformed payload.
-      const hookOutcome = await this.runToolWithHooks(
-        tool,
-        tc as ParsedToolCall<Tool>,
-        turnContext,
-      );
-
-      if (hookOutcome.type === 'parse_error') {
-        this.broadcastToolResult(tc.id, String(tc.name), isMcpTool(tool) ? 'mcp' : 'client', {
-          error: hookOutcome.errorMessage,
-        } as InferToolOutputsUnion<TTools>);
-        return createRejectedResult(tc.id, String(tc.name), hookOutcome.errorMessage);
-      }
-
-      if (hookOutcome.type === 'hook_blocked') {
-        return createRejectedResult(tc.id, String(tc.name), hookOutcome.reason);
-      }
-
-      const result = hookOutcome.result;
-
-      if (result === null) {
-        // HITL tool paused — no unsent result for this call in this round
-        return null;
-      }
-
-      if (isAsyncToolInvocation(result)) {
-        return this.settleAsyncInvocationAsUnsent(tc, tool, result);
-      }
-
-      if (result.error) {
-        return createRejectedResult(tc.id, String(tc.name), result.error.message);
-      }
-      return createUnsentResult(
-        tc.id,
-        String(tc.name),
-        await this.unsentModelOutput(tc as ParsedToolCall<Tool>, result.result),
-      );
+      return this.executeToolForUnsentResult(tool, tc, turnContext, true);
     });
 
     const settledResults = await Promise.allSettled(toolCallPromises);
@@ -4266,37 +4467,18 @@ export class ModelResult<
     work.catch(() => undefined);
 
     // Grace window: work settling in time yields a plain synchronous output.
+    // Arm the per-tool timeoutMs deadline immediately when the background work
+    // starts — independent of graceMs — so timeoutMs < graceMs (including the
+    // default 250ms graceMs) still aborts ctx.signal and settles on time.
     const graceMs = invocation.graceMs;
     if (graceMs > 0) {
-      // The timer is cleared when the work settles first (same discipline
-      // as raceToolDeadline) — it's unref'd, but a leaked timer is still a
-      // leaked timer.
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      const settled = await Promise.race([
-        work.then(
-          (result) => ({
-            outcome: 'ok' as const,
-            result,
-          }),
-          (error: unknown) => ({
-            outcome: 'error' as const,
-            error,
-          }),
-        ),
-        new Promise<'pending'>((resolve) => {
-          graceTimer = setTimeout(() => resolve('pending'), graceMs);
-          if (
-            typeof graceTimer === 'object' &&
-            'unref' in graceTimer &&
-            typeof graceTimer.unref === 'function'
-          ) {
-            graceTimer.unref();
-          }
-        }),
-      ]);
-      if (graceTimer !== undefined) {
-        clearTimeout(graceTimer);
-      }
+      const settled = await this.raceBackgroundGraceWindow(
+        work,
+        String(toolCall.name),
+        graceMs,
+        value.timeoutMs,
+        controller,
+      );
 
       if (settled !== 'pending') {
         // Settled in-window: behave exactly like a regular tool. The call
@@ -4452,6 +4634,99 @@ export class ModelResult<
       },
       task: () => task,
     };
+  }
+
+  /**
+   * Race background work against both the grace window and (when configured)
+   * the per-tool timeout deadline. Clears both timers as soon as any branch
+   * settles so handoff to `AsyncToolRegistry.trackBackground` leaves no
+   * duplicate or leaked timer.
+   */
+  private async raceBackgroundGraceWindow(
+    work: Promise<unknown>,
+    toolName: string,
+    graceMs: number,
+    timeoutMs: number | undefined,
+    controller: AbortController,
+  ): Promise<
+    | {
+        outcome: 'ok';
+        result: unknown;
+      }
+    | {
+        outcome: 'error';
+        error: unknown;
+      }
+    | 'pending'
+  > {
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const unrefTimer = (timer: ReturnType<typeof setTimeout>): void => {
+      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    };
+    const participants: Array<
+      Promise<
+        | {
+            outcome: 'ok';
+            result: unknown;
+          }
+        | {
+            outcome: 'error';
+            error: unknown;
+          }
+        | 'pending'
+      >
+    > = [
+      work.then(
+        (result) => ({
+          outcome: 'ok' as const,
+          result,
+        }),
+        (error: unknown) => ({
+          outcome: 'error' as const,
+          error,
+        }),
+      ),
+      new Promise<'pending'>((resolve) => {
+        graceTimer = setTimeout(() => resolve('pending'), graceMs);
+        unrefTimer(graceTimer);
+      }),
+    ];
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      participants.push(
+        new Promise<{
+          outcome: 'error';
+          error: Error;
+        }>((resolve) => {
+          timeoutTimer = setTimeout(() => {
+            const timeoutError = Object.assign(
+              new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`),
+              {
+                code: 'tool_timeout',
+              },
+            );
+            controller.abort(timeoutError);
+            resolve({
+              outcome: 'error' as const,
+              error: timeoutError,
+            });
+          }, timeoutMs);
+          unrefTimer(timeoutTimer);
+        }),
+      );
+    }
+    try {
+      return await Promise.race(participants);
+    } finally {
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+      }
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+      }
+    }
   }
 
   /**
@@ -6151,68 +6426,19 @@ export class ModelResult<
         }
       }
 
-      const hookOutcome = await this.runToolWithHooks(
+      const unsent = await this.executeToolForUnsentResult(
         tool,
-        toolCall as ParsedToolCall<Tool>,
+        toolCall as ParsedToolCall<TTools[number]>,
         turnContext,
-        undefined,
-        undefined,
         false,
       );
-
-      if (hookOutcome.type === 'parse_error') {
-        this.broadcastToolResult(
-          callId,
-          String(toolCall.name),
-          this.toolSourceByName(String(toolCall.name)),
-          {
-            error: hookOutcome.errorMessage,
-          } as InferToolOutputsUnion<TTools>,
-        );
-        unsentResults.push(
-          createRejectedResult(callId, String(toolCall.name), hookOutcome.errorMessage),
-        );
-        continue;
-      }
-
-      if (hookOutcome.type === 'hook_blocked') {
-        unsentResults.push(createRejectedResult(callId, String(toolCall.name), hookOutcome.reason));
-        continue;
-      }
-
-      const result = hookOutcome.result;
-
-      if (result === null) {
+      if (unsent === null) {
         // HITL tool paused on approval — keep the call visible to the caller
         // via pendingToolCalls (status becomes 'awaiting_hitl' below).
         hitlPausedIds.add(callId);
         continue;
       }
-
-      if (isAsyncToolInvocation(result)) {
-        unsentResults.push(
-          await this.settleAsyncInvocationAsUnsent(
-            toolCall as ParsedToolCall<TTools[number]>,
-            tool,
-            result,
-          ),
-        );
-        continue;
-      }
-
-      if (result.error) {
-        unsentResults.push(
-          createRejectedResult(callId, String(toolCall.name), result.error.message),
-        );
-      } else {
-        unsentResults.push(
-          createUnsentResult(
-            callId,
-            String(toolCall.name),
-            await this.unsentModelOutput(toolCall as ParsedToolCall<Tool>, result.result),
-          ),
-        );
-      }
+      unsentResults.push(unsent);
     }
 
     // Process rejections
