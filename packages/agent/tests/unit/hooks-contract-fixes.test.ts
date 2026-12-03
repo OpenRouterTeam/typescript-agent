@@ -519,3 +519,209 @@ describe('blocking hooks fail closed when the chain is aborted', () => {
     expect(result.blocked).toBe(false);
   });
 });
+
+describe('blocking hooks fail closed when a handler or payload fails', () => {
+  const preToolUsePayload = {
+    toolName: 't',
+    toolInput: {},
+  };
+  const emitContext = {
+    toolName: 't',
+  };
+
+  it('blocks PreToolUse when a handler throws', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    manager.on('PreToolUse', {
+      handler: () => {
+        throw new Error('policy service unavailable');
+      },
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: PreToolUse hook handler 0 failed');
+  });
+
+  it('stops the PreToolUse chain at the throwing handler', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    const later = vi.fn();
+    manager.on('PreToolUse', {
+      handler: () => {
+        throw new Error('boom');
+      },
+    });
+    manager.on('PreToolUse', {
+      handler: later,
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(result.blocked).toBe(true);
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it('blocks PreToolUse when a matcher function throws', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    const handler = vi.fn();
+    manager.on('PreToolUse', {
+      matcher: () => {
+        throw new Error('bad matcher');
+      },
+      handler,
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: PreToolUse hook matcher/filter for handler 0 threw');
+  });
+
+  it('blocks PreToolUse when a filter throws', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    manager.on('PreToolUse', {
+      filter: () => {
+        throw new Error('bad filter');
+      },
+      handler: () => {},
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: PreToolUse hook matcher/filter for handler 0 threw');
+  });
+
+  it('blocks PreToolUse when a handler returns an invalid result', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    manager.on('PreToolUse', {
+      handler: () =>
+        ({
+          block: 42,
+        }) as never,
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: PreToolUse hook handler 0 failed');
+  });
+
+  it('blocks UserPromptSubmit when a handler throws', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    manager.on('UserPromptSubmit', {
+      handler: () => {
+        throw new Error('moderation down');
+      },
+    });
+
+    const result = await manager.emit('UserPromptSubmit', {
+      prompt: 'hi',
+    });
+
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: UserPromptSubmit hook handler 0 failed');
+  });
+
+  it('blocks PreToolUse when the payload fails validation', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    const handler = vi.fn();
+    manager.on('PreToolUse', {
+      handler,
+    });
+
+    const result = await manager.emit(
+      'PreToolUse',
+      {
+        toolName: 't',
+        toolInput: 'not an object',
+      } as never,
+      emitContext,
+    );
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toBe('Blocked: PreToolUse hook payload failed validation');
+  });
+
+  it('reports a reason when a blocking chain is aborted', async () => {
+    const manager = new HooksManager();
+    manager.on('PreToolUse', {
+      handler: () => {
+        manager.abortInflight('shutdown');
+      },
+    });
+    manager.on('PreToolUse', {
+      handler: () => {},
+    });
+
+    const result = await manager.emit('PreToolUse', preToolUsePayload, emitContext);
+
+    expect(result.blocked).toBe(true);
+    expect(result.blockReason).toContain('aborted');
+  });
+
+  it('keeps log-and-continue for non-blocking hooks', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+    const later = vi.fn();
+    manager.on('PostToolUse', {
+      handler: () => {
+        throw new Error('telemetry down');
+      },
+    });
+    manager.on('PostToolUse', {
+      handler: later,
+    });
+
+    const result = await manager.emit(
+      'PostToolUse',
+      {
+        toolName: 't',
+        toolInput: {},
+        toolOutput: 'ok',
+        durationMs: 1,
+      },
+      emitContext,
+    );
+
+    expect(later).toHaveBeenCalledOnce();
+    expect(result.blocked).toBe(false);
+    expect(result.blockReason).toBeUndefined();
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('keeps blocked false for a non-blocking hook with an invalid payload', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const manager = new HooksManager();
+
+    const result = await manager.emit('PostToolUse', {
+      toolName: 1,
+    } as never);
+
+    expect(result.blocked).toBe(false);
+  });
+
+  it('still rethrows in strict mode', async () => {
+    const manager = new HooksManager(undefined, {
+      throwOnHandlerError: true,
+    });
+    manager.on('PreToolUse', {
+      handler: () => {
+        throw new Error('strict boom');
+      },
+    });
+
+    await expect(manager.emit('PreToolUse', preToolUsePayload, emitContext)).rejects.toThrow(
+      'strict boom',
+    );
+  });
+});

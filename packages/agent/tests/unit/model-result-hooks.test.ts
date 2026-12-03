@@ -278,6 +278,46 @@ describe('ModelResult hooks integration', () => {
       expect(fail).not.toHaveBeenCalled();
     });
 
+    it('returns hook_blocked without running the tool when a PreToolUse handler throws', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const hooks = new HooksManager();
+      hooks.on('PreToolUse', {
+        handler: () => {
+          throw new Error('policy service unavailable');
+        },
+      });
+
+      const execSpy = vi.fn();
+      const tool = makeAutoTool('guarded', () => {
+        execSpy();
+        return {
+          shouldNotRun: true,
+        };
+      });
+      const m = buildModelResult({
+        tools: [
+          tool,
+        ] as const,
+        hooks,
+      });
+
+      const result = await internal(m).runToolWithHooks(
+        tool,
+        {
+          id: 'call_g',
+          name: 'guarded',
+          arguments: {},
+        },
+        {
+          numberOfTurns: 1,
+        },
+      );
+
+      expect(result.type).toBe('hook_blocked');
+      expect(result.reason).toBe('Blocked: PreToolUse hook handler 0 failed');
+      expect(execSpy).not.toHaveBeenCalled();
+    });
+
     it('fires PostToolUseFailure when the tool throws', async () => {
       const hooks = new HooksManager();
       const fail = vi.fn();

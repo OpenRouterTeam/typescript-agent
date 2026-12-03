@@ -5,6 +5,7 @@ import { BUILT_IN_HOOK_NAMES, BUILT_IN_HOOKS } from './hooks-schemas.js';
 import type {
   BuiltInHookDefinitions,
   EmitResult,
+  HookBehavior,
   HookDefinition,
   HookEntry,
   HookHandler,
@@ -12,6 +13,7 @@ import type {
   HooksManagerOptions,
   LifecycleHookContext,
 } from './hooks-types.js';
+import { HOOK_BEHAVIOR } from './hooks-types.js';
 
 //#region Types
 
@@ -194,11 +196,19 @@ export class HooksManager<Custom extends HookRegistry = Record<string, never>> {
           throw err;
         }
         console.warn(err.message);
+        // A blocking hook (PreToolUse, UserPromptSubmit) fails closed: its
+        // guards never ran, so the emit must not read as an approval.
+        const failsClosed =
+          (HOOK_BEHAVIOR as Partial<Record<string, HookBehavior>>)[hookName]?.blockField !==
+          undefined;
         return {
           results: [],
           pending: [],
           finalPayload: chainPayload,
-          blocked: false,
+          blocked: failsClosed,
+          ...(failsClosed && {
+            blockReason: `Blocked: ${hookName} hook payload failed validation`,
+          }),
           mutated: false,
         };
       }
