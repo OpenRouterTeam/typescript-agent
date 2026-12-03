@@ -4,6 +4,7 @@ import type * as models from '@openrouter/sdk/models';
 import type { CallModelInput } from '../lib/async-params.js';
 import { appendToMessages, updateState } from '../lib/conversation-state.js';
 import type { ModelResult } from '../lib/model-result.js';
+import { mapTaskResultForModel } from '../lib/task-result-for-model.js';
 import { validateToolOutput } from '../lib/tool-executor.js';
 import { TASK_RESULT_BOUNDARY } from '../lib/tool-task.js';
 import type { PendingAsyncTool, StateAccessor, Tool, ToolTaskStatus } from '../lib/tool-types.js';
@@ -246,7 +247,12 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
       );
     }
 
-    const envelope = buildResumeEnvelope(entry, task, request.tools);
+    const envelope = await buildResumeEnvelope({
+      entry,
+      task,
+      tools: request.tools,
+      messages: state.messages,
+    });
 
     envelopes.push(buildTaskResultMessage(envelope));
     // Persist the entry's real terminal status. 'expired' / 'timed_out'
@@ -328,16 +334,52 @@ export async function resumeToolResults<TTools extends readonly Tool[]>(
 }
 
 /**
+ * The JSON-parsed arguments of the `function_call` that started `callId`,
+ * or `{}` when that item is no longer in history or does not parse.
+ */
+function findCallArguments(messages: unknown, callId: string): unknown {
+  if (!Array.isArray(messages)) {
+    return {};
+  }
+  for (const item of messages) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      item.type === 'function_call' &&
+      item.callId === callId
+    ) {
+      const args: unknown = item.arguments;
+      if (typeof args !== 'string') {
+        return args ?? {};
+      }
+      try {
+        return JSON.parse(args);
+      } catch {
+        return {};
+      }
+    }
+  }
+  return {};
+}
+
+/**
  * Build the `tool_task_result` envelope for one resume entry. Successful
  * outputs are validated against the owning tool's `outputSchema` when the
- * tool is available; error entries carry the caller's refined status
- * (default `'failed'`).
+ * tool is available, then mapped through its `toModelOutput` (a mapper
+ * failure delivers the task as failed); error entries carry the caller's
+ * refined status (default `'failed'`).
  */
-function buildResumeEnvelope(
-  entry: ResumeToolResultEntry,
-  task: PendingAsyncTool,
-  tools: readonly Tool[] | undefined,
-): ToolTaskResultEnvelope {
+async function buildResumeEnvelope({
+  entry,
+  task,
+  tools,
+  messages,
+}: {
+  entry: ResumeToolResultEntry;
+  task: PendingAsyncTool;
+  tools: readonly Tool[] | undefined;
+  messages: unknown;
+}): Promise<ToolTaskResultEnvelope> {
   if ('output' in entry && entry.error === undefined) {
     const tool = tools?.find((t) => isClientTool(t) && t.function.name === task.name);
     // Fail closed: when a tools list was supplied but the owning tool is
@@ -352,13 +394,28 @@ function buildResumeEnvelope(
     if (tool && isUnifiedTool(tool) && tool.function.outputSchema !== undefined) {
       output = validateToolOutput(tool.function.outputSchema, output);
     }
+    const mapped = await mapTaskResultForModel(tool, {
+      name: task.name,
+      input: findCallArguments(messages, task.callId),
+      result: output,
+    });
+    if (!mapped.ok) {
+      return {
+        type: 'tool_task_result',
+        tool: task.name,
+        taskId: task.taskId,
+        callId: task.callId,
+        status: 'failed',
+        error: mapped.error,
+      };
+    }
     return {
       type: 'tool_task_result',
       tool: task.name,
       taskId: task.taskId,
       callId: task.callId,
       status: 'completed',
-      result: output,
+      result: mapped.result,
     };
   }
   return {
