@@ -286,6 +286,23 @@ const DUPLICATE_CALL_ID = Symbol('duplicate-call-id');
  * Human-readable label for a value that failed the `isRecord` check. Used
  * exclusively to make `toModelOutput` misuse errors specific.
  */
+/** Serialize one settled task as a `tool_task_result` envelope line. */
+function lateTaskEnvelope(task: SettledToolTask): string {
+  return JSON.stringify({
+    type: 'tool_task_result',
+    tool: task.name,
+    taskId: task.taskId,
+    callId: task.callId,
+    status: task.status,
+    ...(task.result !== undefined && {
+      result: task.result,
+    }),
+    ...(task.error !== undefined && {
+      error: task.error,
+    }),
+  });
+}
+
 function describeNonRecord(value: unknown): string {
   if (value === null) {
     return 'null';
@@ -3751,28 +3768,17 @@ export class ModelResult<
       // must cover long-running results, which are exactly the ones that
       // arrive from external processes.
       await this.emitAsyncSettledHooks(task);
-      envelopes.push(
-        JSON.stringify({
-          type: 'tool_task_result',
-          tool: task.name,
-          taskId: task.taskId,
-          callId: task.callId,
-          status: task.status,
-          ...(task.result !== undefined && {
-            result: task.result,
-          }),
-          ...(task.error !== undefined && {
-            error: task.error,
-          }),
-        }),
-      );
+      const delivered = await this.lateTaskForModel(task);
+      envelopes.push(lateTaskEnvelope(delivered));
       // Record settlement for the at-most-once guard. The pending entry is
       // KEPT with its terminal status (not removed) — same policy as
       // resumeToolResults — so a late external resolution by taskId OR
       // callId resolves to ToolTaskAlreadySettledError, never "not found".
       if (this.currentState) {
         const terminalStatus =
-          task.status === 'completed' || task.status === 'cancelled' ? task.status : 'failed';
+          delivered.status === 'completed' || delivered.status === 'cancelled'
+            ? delivered.status
+            : 'failed';
         this.currentState = updateState(this.currentState, {
           settledAsyncCallIds: [
             ...(this.currentState.settledAsyncCallIds ?? []),
@@ -3803,6 +3809,54 @@ export class ModelResult<
     // into a doom-loop stop.
     this.doomLoopMonitor?.resetTextStreak();
     return true;
+  }
+
+  /**
+   * Map a settled background task's result through the tool's
+   * `toModelOutput` before it is embedded in a `tool_task_result` envelope,
+   * so late deliveries hide the same fields as in-round results. The mapper
+   * gets the schema-parsed input (raw arguments when parsing fails, as in
+   * `computeToolOutputForModel`). A mapper that throws or returns an
+   * unknown type fails the delivery instead of sending the raw result.
+   */
+  private async lateTaskForModel(task: SettledToolTask): Promise<SettledToolTask> {
+    if (task.status !== 'completed') {
+      return task;
+    }
+    const tool = this.options.tools?.find((t) => isClientTool(t) && t.function.name === task.name);
+    if (!tool || !isAutoResolvableTool(tool) || !tool.function.toModelOutput) {
+      return task;
+    }
+    const { result: _raw, ...rest } = task;
+    try {
+      const parsed = z4.safeParse(tool.function.inputSchema, task.input ?? {});
+      const input: unknown = parsed.success ? parsed.data : (task.input ?? {});
+      if (!isRecord(input)) {
+        throw new Error(
+          `toolCall.arguments for "${task.name}" must be an object after Zod validation, got ${describeNonRecord(input)}`,
+        );
+      }
+      const mapped: {
+        type: string;
+        value?: unknown;
+      } = await tool.function.toModelOutput({
+        output: task.result,
+        input,
+      });
+      if (mapped.type !== 'content' && mapped.type !== 'json') {
+        throw new Error(`toModelOutput for "${task.name}" must return type 'content' or 'json'`);
+      }
+      return {
+        ...rest,
+        result: mapped.value ?? null,
+      };
+    } catch (error) {
+      return {
+        ...rest,
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   /**
@@ -5370,27 +5424,17 @@ export class ModelResult<
     if (settled.length === 0 || !this.stateAccessor || !this.currentState) {
       return;
     }
+    const delivered: SettledToolTask[] = [];
+    for (const task of settled) {
+      delivered.push(await this.lateTaskForModel(task));
+    }
     const terminalByCallId = new Map(
-      settled.map((t) => [
+      delivered.map((t) => [
         t.callId,
         t.status === 'completed' || t.status === 'cancelled' ? t.status : ('failed' as const),
       ]),
     );
-    const envelopes = settled.map((t) =>
-      JSON.stringify({
-        type: 'tool_task_result',
-        tool: t.name,
-        taskId: t.taskId,
-        callId: t.callId,
-        status: t.status,
-        ...(t.result !== undefined && {
-          result: t.result,
-        }),
-        ...(t.error !== undefined && {
-          error: t.error,
-        }),
-      }),
-    );
+    const envelopes = delivered.map(lateTaskEnvelope);
     await this.saveStateSafely({
       messages: appendToMessages(this.currentState.messages, [
         {
