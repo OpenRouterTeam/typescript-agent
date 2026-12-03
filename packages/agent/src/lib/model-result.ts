@@ -3834,7 +3834,9 @@ export class ModelResult<
         result: output,
       },
     });
-    return Array.isArray(modelOutput) ? modelOutput : output;
+    // A string here is the serialized `json` mapper value; parse it back so
+    // `unsentResultsToAPIFormat` serializes it once.
+    return Array.isArray(modelOutput) ? modelOutput : JSON.parse(modelOutput);
   }
 
   private async computeToolOutputForModel(value: {
@@ -3874,7 +3876,12 @@ export class ModelResult<
     if (modelOutputResult.type === 'content') {
       return modelOutputResult.value;
     }
-    return JSON.stringify(value.result.result);
+    if (modelOutputResult.type === 'json') {
+      return JSON.stringify(modelOutputResult.value) ?? 'null';
+    }
+    throw new Error(
+      `toModelOutput for "${value.toolCall.name}" must return type 'content' or 'json'`,
+    );
   }
 
   /**
