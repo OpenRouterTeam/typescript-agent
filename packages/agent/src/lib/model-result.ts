@@ -195,6 +195,46 @@ function isForcedToolChoice(toolChoice: models.ResponsesRequest['toolChoice']): 
   return toolChoice.type !== 'allowed_tools' || toolChoice.mode === 'required';
 }
 
+/**
+ * Client function tools a dispatched `toolChoice` lets the model call, or null
+ * when it does not restrict them. `toolChoice` is only a request to the
+ * server, so the engine re-checks returned calls against this set.
+ *
+ * - `undefined`, `'auto'`, `'required'` → null (any tool)
+ * - `'none'` → no tools
+ * - `{ type: 'function', name }` → that one tool
+ * - `allowed_tools` → the `function` entries of its list
+ * - any other forced choice (server, MCP, shell, …) → no function tools
+ */
+function functionToolsPermittedByToolChoice(
+  toolChoice: models.ResponsesRequest['toolChoice'],
+): ReadonlySet<string> | null {
+  if (toolChoice === undefined || toolChoice === 'auto' || toolChoice === 'required') {
+    return null;
+  }
+  if (toolChoice === 'none') {
+    return new Set();
+  }
+  if (typeof toolChoice === 'string') {
+    return null;
+  }
+  if (toolChoice.type === 'function') {
+    return new Set([
+      toolChoice.name,
+    ]);
+  }
+  if (toolChoice.type === 'allowed_tools') {
+    const names = new Set<string>();
+    for (const entry of toolChoice.tools) {
+      if (isRecord(entry) && entry['type'] === 'function' && typeof entry['name'] === 'string') {
+        names.add(entry['name']);
+      }
+    }
+    return names;
+  }
+  return new Set();
+}
+
 /** Stable identity for a concrete forced choice; null means tools are not forced. */
 function forcedToolChoiceKey(toolChoice: models.ResponsesRequest['toolChoice']): string | null {
   return isForcedToolChoice(toolChoice) ? canonicalizeKeyMaterial(toolChoice) : null;
@@ -720,6 +760,9 @@ export class ModelResult<
   private configuredForcedToolChoiceKey: string | null = null;
   private configuredToolChoice: models.ResponsesRequest['toolChoice'];
   private preparedEffectiveToolChoice: models.ResponsesRequest['toolChoice'];
+  // Tool choice on the most recent wire request; its response's calls are
+  // checked against it before any approval, hook, or execution.
+  private dispatchedToolChoice: models.ResponsesRequest['toolChoice'];
   private preparedToolChoiceCommit: ToolChoiceStateCommit | null = null;
   private dispatchedToolChoiceCommit: ToolChoiceStateCommit | null = null;
   private dispatchedCallerToolChoice = false;
@@ -3470,6 +3513,67 @@ export class ModelResult<
   }
 
   /**
+   * Refuse calls to tools the dispatched `toolChoice` did not offer. A server
+   * or model that ignores `toolChoice` must not widen what the engine runs:
+   * each such call gets a denied result, the same as a PermissionRequest
+   * "deny", and never reaches approval, hooks, or `execute`.
+   *
+   * Only calls the engine would run are denied here (auto-resolvable tools and
+   * the task tool). Manual tool calls are never executed by the engine and are
+   * still handed to the caller; unknown tools keep their existing handling.
+   * Each call is judged once per response (the shared initial approval gate),
+   * so revisiting the same response does not re-arm a consumed denial.
+   */
+  private denyCallsOutsideToolChoice(
+    toolCalls: ParsedToolCall<Tool>[],
+    responseKey: string,
+    occurrences: Map<ParsedToolCall<Tool>, string>,
+  ): {
+    permittedCalls: ParsedToolCall<Tool>[];
+    outsideToolChoice: {
+      tc: ParsedToolCall<Tool>;
+      reason: string;
+    }[];
+  } {
+    const permitted = functionToolsPermittedByToolChoice(this.dispatchedToolChoice);
+    if (permitted === null) {
+      return {
+        permittedCalls: toolCalls,
+        outsideToolChoice: [],
+      };
+    }
+    const permittedCalls: ParsedToolCall<Tool>[] = [];
+    const outsideToolChoice: {
+      tc: ParsedToolCall<Tool>;
+      reason: string;
+    }[] = [];
+    for (const toolCall of toolCalls) {
+      const name = String(toolCall.name);
+      const key = this.approvalGateKey('initial', responseKey, occurrences.get(toolCall) ?? '');
+      const engineRuns =
+        (name === TASK_TOOL_NAME && this.taskToolActive()) ||
+        this.options.tools?.some(
+          (t) => isClientTool(t) && t.function.name === name && isAutoResolvableTool(t),
+        ) === true;
+      if (permitted.has(name) || !engineRuns || this.completedApprovalGates.has(key)) {
+        permittedCalls.push(toolCall);
+        continue;
+      }
+      this.completedApprovalGates.add(key);
+      const reason = `Tool "${name}" is not allowed by the tool_choice for this turn`;
+      this.hookDeniedCalls.set(toolCall.id, reason);
+      outsideToolChoice.push({
+        tc: toolCall,
+        reason,
+      });
+    }
+    return {
+      permittedCalls,
+      outsideToolChoice,
+    };
+  }
+
+  /**
    * Check for tools requiring approval and handle accordingly.
    * Partitions tool calls into those needing approval and those that can auto-execute.
    *
@@ -3500,9 +3604,14 @@ export class ModelResult<
     const responseToolCalls = extractToolCallsFromResponse(currentResponse);
     const toolCalls = responseToolCalls.length > 0 ? responseToolCalls : suppliedToolCalls;
     const occurrences = this.assignApprovalCallOccurrences(currentResponse, toolCalls);
+    const { permittedCalls, outsideToolChoice } = this.denyCallsOutsideToolChoice(
+      toolCalls,
+      responseKey,
+      occurrences,
+    );
 
     const { unseenCalls, blockedCalls } = await this.classifyInitialApprovalCalls(
-      toolCalls,
+      permittedCalls,
       responseKey,
       occurrences,
     );
@@ -3568,6 +3677,10 @@ export class ModelResult<
     const combinedResults: UnsentToolResult<TTools>[] = [
       ...unsentResults,
       ...denied.map(
+        (d) =>
+          createRejectedResult(d.tc.id, String(d.tc.name), d.reason) as UnsentToolResult<TTools>,
+      ),
+      ...outsideToolChoice.map(
         (d) =>
           createRejectedResult(d.tc.id, String(d.tc.name), d.reason) as UnsentToolResult<TTools>,
       ),
@@ -5758,6 +5871,7 @@ export class ModelResult<
    * produce a different semantic key and therefore cannot commit caller state.
    */
   private beginToolChoiceDispatch(actualToolChoice: models.ResponsesRequest['toolChoice']): void {
+    this.dispatchedToolChoice = actualToolChoice;
     this.dispatchedCallerToolChoice =
       canonicalizeKeyMaterial(actualToolChoice ?? null) ===
       canonicalizeKeyMaterial(this.preparedEffectiveToolChoice ?? null);
