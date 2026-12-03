@@ -1910,6 +1910,14 @@ export interface PendingAsyncTool {
    */
   orphaned?: boolean;
   /**
+   * Deterministic SHA-256 fingerprint of the owning tool's name and schemas
+   * (`inputSchema` + `outputSchema`). Persisted so `resumeToolResults` and
+   * deferred completion methods can verify that a settling tool carries the
+   * same contract as the tool that started the task — even across processes.
+   * Additive within ConversationState version 1.
+   */
+  toolFingerprint?: string;
+  /**
    * The most recent log entry, truncated (~200 chars) — the one piece of
    * progress that survives a process restart. Additive within
    * ConversationState version 1.

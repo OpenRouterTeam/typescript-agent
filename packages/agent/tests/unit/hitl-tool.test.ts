@@ -1043,6 +1043,146 @@ describe('applyOnResponseReceivedHooks', () => {
     );
     expect(result).toBe(input);
   });
+
+  it('strips extra fields from onResponseReceived return value per outputSchema', async () => {
+    const t = tool({
+      name: 'approve',
+      inputSchema: z.object({
+        amount: z.number(),
+      }),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      onToolCalled: async () => null,
+      onResponseReceived: async (raw) => {
+        if (!isRawRecord(raw)) {
+          return {
+            ok: false,
+          };
+        }
+        return {
+          ok: Boolean(raw['ok']),
+          secretToken: 'should-be-stripped',
+        } as {
+          ok: boolean;
+        };
+      },
+    });
+
+    const input: models.InputsUnion = [
+      callItem('c1', 'approve'),
+      outputItem(
+        'c1',
+        JSON.stringify({
+          ok: true,
+        }),
+      ),
+    ];
+
+    const result = await applyOnResponseReceivedHooks(
+      input,
+      [
+        t,
+      ],
+      turnContext,
+    );
+    const arr = result as unknown[];
+    const out = arr[1] as models.FunctionCallOutputItem;
+    expect(out.output).toBe(
+      JSON.stringify({
+        ok: true,
+      }),
+    );
+  });
+
+  it('strips extra fields from raw output per outputSchema when no onResponseReceived hook is defined', async () => {
+    const t = tool({
+      name: 'approve',
+      inputSchema: z.object({
+        amount: z.number(),
+      }),
+      outputSchema: z.object({
+        ok: z.boolean(),
+      }),
+      onToolCalled: async () => null,
+    });
+
+    const input: models.InputsUnion = [
+      callItem('c1', 'approve'),
+      outputItem(
+        'c1',
+        JSON.stringify({
+          ok: true,
+          internalSecret: 'must-not-reach-model',
+        }),
+      ),
+    ];
+
+    const result = await applyOnResponseReceivedHooks(
+      input,
+      [
+        t,
+      ],
+      turnContext,
+    );
+    expect(result).not.toBe(input);
+    const arr = result as unknown[];
+    const out = arr[1] as models.FunctionCallOutputItem;
+    expect(out.output).toBe(
+      JSON.stringify({
+        ok: true,
+      }),
+    );
+  });
+
+  it('strips extra fields from content-array output when no onResponseReceived hook is defined', async () => {
+    const t = tool({
+      name: 'describe',
+      inputSchema: z.object({
+        id: z.string(),
+      }),
+      outputSchema: z.array(
+        z.object({
+          type: z.literal('input_text'),
+          text: z.string(),
+        }),
+      ),
+      onToolCalled: async () => null,
+    });
+
+    const input: models.InputsUnion = [
+      callItem('c1', 'describe'),
+      {
+        type: 'function_call_output',
+        id: 'output_c1',
+        callId: 'c1',
+        output: [
+          {
+            type: 'input_text',
+            text: 'visible',
+            extraSecret: 'strip-me',
+          } as models.FunctionCallOutputItemOutputUnion1,
+        ],
+      },
+    ];
+
+    const result = await applyOnResponseReceivedHooks(
+      input,
+      [
+        t,
+      ],
+      turnContext,
+    );
+    expect(result).not.toBe(input);
+    const arr = result as unknown[];
+    const out = arr[1] as models.FunctionCallOutputItem;
+    expect(out.output).toEqual([
+      {
+        type: 'input_text',
+        text: 'visible',
+      },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1953,6 +2093,7 @@ describe('initStream does not re-hook historical outputs (Fix #3)', () => {
       }),
       outputSchema: z.object({
         ok: z.boolean(),
+        hooked: z.boolean().optional(),
       }),
       onToolCalled: async () => null,
       onResponseReceived,
