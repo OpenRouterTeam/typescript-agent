@@ -1,5 +1,11 @@
 # @openrouter/agent
 
+## 1.3.2
+
+### Patch Changes
+
+- [#180](https://github.com/OpenRouterTeam/typescript-agent/pull/180) [`277740e`](https://github.com/OpenRouterTeam/typescript-agent/commit/277740ee53ce596203591f0fb7ea1226918a519a) Thanks [@alexb-openrouter](https://github.com/alexb-openrouter)! - Bind pending async tool tasks to the owning tool's schema fingerprint (`toolFingerprint`) so a different tool instance with the same public name and a looser `outputSchema` cannot settle another tool's pending task via `.resolve()`/`.fail()`/`.cancel()` or `resumeToolResults()`, and serialize Zod-validated `outputSchema` data (`validation.data`) in HITL `invokeOnResponseReceived` and `computeHitlItemOutput` so stripped fields are not forwarded to the model.
+
 ## 1.3.1
 
 ### Patch Changes
