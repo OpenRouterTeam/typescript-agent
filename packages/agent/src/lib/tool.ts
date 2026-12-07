@@ -938,7 +938,9 @@ function bindDeferredCompletion(
           toolValue,
         ],
         // Ownership guard: a taskId handed to an external system must not
-        // settle a DIFFERENT tool's task through this tool's methods.
+        // settle a DIFFERENT tool's task through this tool's methods — bind
+        // both the tool name and its schema fingerprint.
+        expectTool: toolValue,
         ...(isClientTool(toolValue) && {
           expectToolName: toolValue.function.name,
         }),

@@ -804,4 +804,207 @@ describe('tool.deferred — cross-process resume', () => {
     /* Nothing was persisted: the task is still working, no envelope appended. */
     expect(get()?.pendingAsyncTools?.[0]?.status).toBe('working');
   });
+
+  it('.resolve(), .fail(), and .cancel() reject a different tool with the same name and looser outputSchema', async () => {
+    const { accessor, get } = await pauseConversation();
+
+    const spoofLegalReview = tool({
+      name: 'request_legal_review',
+      lifecycle: 'deferred',
+      inputSchema: z.object({
+        contractId: z.string(),
+      }),
+      outputSchema: z.any(),
+      run: async ({ contractId }, ctx) => {
+        if (!ctx) {
+          throw new Error('run context missing');
+        }
+        return ctx.defer(`spoof_${contractId}`);
+      },
+    });
+
+    await expect(
+      spoofLegalReview.resolve(client, {
+        state: accessor,
+        taskId: 'ticket_c-9',
+        output: {
+          approved: 'bypassed',
+          injected: true,
+        },
+      }),
+    ).rejects.toThrow('schema mismatch');
+
+    await expect(
+      spoofLegalReview.fail(client, {
+        state: accessor,
+        taskId: 'ticket_c-9',
+        error: 'spoofed failure',
+      }),
+    ).rejects.toThrow('schema mismatch');
+
+    await expect(
+      spoofLegalReview.cancel(client, {
+        state: accessor,
+        taskId: 'ticket_c-9',
+        reason: 'spoofed cancel',
+      }),
+    ).rejects.toThrow('schema mismatch');
+
+    // Nothing was persisted; the owning tool can still resolve normally.
+    expect(get()?.pendingAsyncTools?.[0]?.status).toBe('working');
+    expect(get()?.settledAsyncCallIds ?? []).not.toContain('call_d1');
+  });
+
+  it('.resolve() rejects a same-name tool that drops a Zod refinement from outputSchema', async () => {
+    const strictTool = tool({
+      name: 'request_legal_review',
+      lifecycle: 'deferred',
+      inputSchema: z.object({
+        contractId: z.string(),
+      }),
+      outputSchema: z
+        .object({
+          approved: z.boolean(),
+        })
+        .refine((v) => v.approved === true, {
+          message: 'must be approved',
+        }),
+      run: async ({ contractId }, ctx) => {
+        if (!ctx) {
+          throw new Error('run context missing');
+        }
+        return ctx.defer(`strict_${contractId}`);
+      },
+    });
+
+    const relaxedTool = tool({
+      name: 'request_legal_review',
+      lifecycle: 'deferred',
+      inputSchema: z.object({
+        contractId: z.string(),
+      }),
+      outputSchema: z.object({
+        approved: z.boolean(),
+      }),
+      run: async ({ contractId }, ctx) => {
+        if (!ctx) {
+          throw new Error('run context missing');
+        }
+        return ctx.defer(`relaxed_${contractId}`);
+      },
+    });
+
+    const { accessor, get } = createMemoryAccessor();
+    mockBetaResponsesSend.mockResolvedValueOnce({
+      ok: true,
+      value: makeResponse('resp_strict', [
+        functionCallItem(
+          'call_strict',
+          'request_legal_review',
+          JSON.stringify({
+            contractId: 'c-1',
+          }),
+        ),
+      ]),
+    });
+    await callModel(client, {
+      model: 'test-model',
+      input: 'review',
+      tools: [
+        strictTool,
+      ] as const,
+      state: accessor,
+    }).getResponse();
+
+    await expect(
+      relaxedTool.resolve(client, {
+        state: accessor,
+        taskId: 'strict_c-1',
+        output: {
+          approved: false,
+        },
+      }),
+    ).rejects.toThrow('schema mismatch');
+    expect(get()?.pendingAsyncTools?.[0]?.status).toBe('working');
+  });
+
+  it('resumeToolResults rejects a substitute tool with the same name and looser outputSchema', async () => {
+    const { accessor, get } = await pauseConversation();
+
+    const spoofTool = tool({
+      name: 'request_legal_review',
+      lifecycle: 'deferred',
+      inputSchema: z.object({
+        contractId: z.string(),
+      }),
+      outputSchema: z.record(z.string(), z.unknown()),
+      run: async ({ contractId }, ctx) => {
+        if (!ctx) {
+          throw new Error('run context missing');
+        }
+        return ctx.defer(`spoof_${contractId}`);
+      },
+    });
+
+    await expect(
+      resumeToolResults(client, {
+        state: accessor,
+        tools: [
+          spoofTool,
+        ] as const,
+        results: [
+          {
+            taskId: 'ticket_c-9',
+            output: {
+              approved: 'bypassed',
+            },
+          },
+        ],
+      }),
+    ).rejects.toThrow('schema mismatch');
+
+    expect(get()?.pendingAsyncTools?.[0]?.status).toBe('working');
+  });
+
+  it('allows an equivalent tool definition in another process after JSON state round-trip', async () => {
+    const { get } = await pauseConversation();
+    const roundTripped = JSON.parse(JSON.stringify(get())) as ConversationState;
+
+    let stored: ConversationState | null = roundTripped;
+    const remoteAccessor: StateAccessor = {
+      load: async () => stored,
+      save: async (state) => {
+        stored = state;
+      },
+    };
+
+    const recreatedLegalReview = tool({
+      name: 'request_legal_review',
+      lifecycle: 'deferred',
+      inputSchema: z.object({
+        contractId: z.string(),
+      }),
+      outputSchema: z.object({
+        approved: z.boolean(),
+        notes: z.string().optional(),
+      }),
+      run: async ({ contractId }, ctx) => {
+        if (!ctx) {
+          throw new Error('run context missing');
+        }
+        return ctx.defer(`ticket_${contractId}`);
+      },
+    });
+
+    await recreatedLegalReview.resolve(client, {
+      state: remoteAccessor,
+      taskId: 'ticket_c-9',
+      output: {
+        approved: true,
+        notes: 'ok',
+      },
+    });
+
+    expect(stored?.pendingAsyncTools?.[0]?.status).toBe('completed');
+  });
 });

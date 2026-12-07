@@ -133,6 +133,7 @@ export class ToolTask {
   readonly taskId: string;
   readonly callId: string;
   readonly toolName: string;
+  readonly toolFingerprint?: string;
   readonly mode: ToolTaskMode;
   readonly startedAt: number;
   status: ToolTaskStatus;
@@ -163,6 +164,7 @@ export class ToolTask {
     taskId: string;
     callId: string;
     toolName: string;
+    toolFingerprint?: string;
     mode: ToolTaskMode;
     expiresAt?: number;
     pollAfterMs?: number;
@@ -173,6 +175,9 @@ export class ToolTask {
     this.taskId = entry.taskId;
     this.callId = entry.callId;
     this.toolName = entry.toolName;
+    if (entry.toolFingerprint !== undefined) {
+      this.toolFingerprint = entry.toolFingerprint;
+    }
     this.mode = entry.mode;
     this.status = 'working';
     this.startedAt = Date.now();

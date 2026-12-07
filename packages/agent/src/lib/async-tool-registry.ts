@@ -147,6 +147,7 @@ export class AsyncToolRegistry {
     callId: string;
     taskId: string;
     name: string;
+    toolFingerprint?: string;
     expiresAt?: number;
     pollAfterMs?: number;
   }): ToolTask {
@@ -154,6 +155,9 @@ export class AsyncToolRegistry {
       taskId: entry.taskId,
       callId: entry.callId,
       toolName: entry.name,
+      ...(entry.toolFingerprint !== undefined && {
+        toolFingerprint: entry.toolFingerprint,
+      }),
       mode: 'defer',
       ...(entry.expiresAt !== undefined && {
         expiresAt: entry.expiresAt,
@@ -276,6 +280,9 @@ export class AsyncToolRegistry {
           callId: task.callId,
           taskId: task.taskId,
           name: task.toolName,
+          ...(task.toolFingerprint !== undefined && {
+            toolFingerprint: task.toolFingerprint,
+          }),
           mode: task.mode,
           status: task.status,
           startedAt: task.startedAt,
@@ -298,6 +305,9 @@ export class AsyncToolRegistry {
       callId: t.callId,
       taskId: t.taskId,
       name: t.toolName,
+      ...(t.toolFingerprint !== undefined && {
+        toolFingerprint: t.toolFingerprint,
+      }),
       mode: t.mode,
       status: t.status,
       startedAt: t.startedAt,

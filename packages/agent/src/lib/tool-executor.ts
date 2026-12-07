@@ -2,6 +2,7 @@ import type * as models from '@openrouter/sdk/models';
 import * as z4 from 'zod/v4';
 import type { $ZodObject, $ZodShape, $ZodType } from 'zod/v4/core';
 import { isContentArray } from './conversation-state.js';
+import { fingerprintKeyMaterial } from './doom-loop.js';
 import { isFunctionCallItem, isFunctionCallOutputItem } from './stream-type-guards.js';
 import type { ToolContextStore, ToolExecutionExtras } from './tool-context.js';
 import { buildToolExecuteContext, buildToolRunContext } from './tool-context.js';
@@ -20,6 +21,7 @@ import type {
 import {
   findDuplicateClientToolName,
   hasExecuteFunction,
+  isClientTool,
   isDeferredHandle,
   isGeneratorTool,
   isHITLTool,
@@ -106,6 +108,159 @@ export function convertZodToJsonSchema(zodSchema: $ZodType): Record<string, unkn
   // jsonSchema is always a Record<string, unknown> from toJSONSchema
   // The overloaded sanitizeJsonSchema preserves this type
   return sanitizeJsonSchema(jsonSchema);
+}
+
+function getZodDef(schema: unknown): Record<string, unknown> | undefined {
+  if (typeof schema !== 'object' || schema === null) {
+    return undefined;
+  }
+  const def = (
+    schema as {
+      _zod?: {
+        def?: Record<string, unknown>;
+      };
+    }
+  )._zod?.def;
+  return def && typeof def === 'object' ? def : undefined;
+}
+
+function summarizeZodChecks(checks: unknown): unknown[] | undefined {
+  if (!Array.isArray(checks) || checks.length === 0) {
+    return undefined;
+  }
+  return checks.map((c) => {
+    const cDef = getZodDef(c);
+    return {
+      check: typeof cDef?.['check'] === 'string' ? cDef['check'] : 'unknown',
+      ...(typeof cDef?.['fn'] === 'function' && {
+        fn: cDef['fn'].toString(),
+      }),
+    };
+  });
+}
+
+function summarizeZodShape(shape: unknown, seen: Set<object>): Record<string, unknown> | undefined {
+  if (!shape || typeof shape !== 'object') {
+    return undefined;
+  }
+  const record = shape as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    sorted[key] = summarizeZodDef(record[key], seen);
+  }
+  return sorted;
+}
+
+const ZOD_CHILD_KEYS = [
+  'catchall',
+  'innerType',
+  'element',
+  'keyType',
+  'valueType',
+  'left',
+  'right',
+  'in',
+  'out',
+] as const;
+
+const ZOD_LIST_KEYS = [
+  'items',
+  'options',
+] as const;
+
+function attachZodChildren(
+  summary: Record<string, unknown>,
+  def: Record<string, unknown>,
+  seen: Set<object>,
+): void {
+  for (const key of ZOD_CHILD_KEYS) {
+    if (def[key] !== undefined) {
+      summary[key] = summarizeZodDef(def[key], seen);
+    }
+  }
+  for (const key of ZOD_LIST_KEYS) {
+    const list = def[key];
+    if (Array.isArray(list)) {
+      summary[key] = list.map((item) => summarizeZodDef(item, seen));
+    }
+  }
+}
+
+/**
+ * Extract a deterministic structural summary of a Zod v4 schema's internal
+ * definition so constraints that JSON Schema cannot represent (refinements,
+ * transforms, `strict`/`passthrough` catchalls, and unrepresentable types
+ * such as `date`, `bigint`, `any` vs `unknown`) participate in tool
+ * fingerprinting.
+ */
+function summarizeZodDef(schema: unknown, seen = new Set<object>()): unknown {
+  const def = getZodDef(schema);
+  if (!def || typeof schema !== 'object' || schema === null) {
+    return null;
+  }
+  if (seen.has(schema)) {
+    return '[circular]';
+  }
+  seen.add(schema);
+  try {
+    const summary: Record<string, unknown> = {
+      type: typeof def['type'] === 'string' ? def['type'] : 'unknown',
+    };
+    const checks = summarizeZodChecks(def['checks']);
+    if (checks !== undefined) {
+      summary['checks'] = checks;
+    }
+    if (typeof def['transform'] === 'function') {
+      summary['transform'] = def['transform'].toString();
+    }
+    const shape = summarizeZodShape(def['shape'], seen);
+    if (shape !== undefined) {
+      summary['shape'] = shape;
+    }
+    attachZodChildren(summary, def, seen);
+    return summary;
+  } finally {
+    seen.delete(schema);
+  }
+}
+
+function describeSchemaForFingerprint(schema: $ZodType): Record<string, unknown> {
+  let jsonSchema: Record<string, unknown> | null = null;
+  try {
+    jsonSchema = sanitizeJsonSchema(
+      z4.toJSONSchema(schema, {
+        target: 'draft-7',
+        unrepresentable: 'any',
+      }),
+    );
+  } catch {
+    jsonSchema = null;
+  }
+  return {
+    jsonSchema,
+    zod: summarizeZodDef(schema),
+  };
+}
+
+/**
+ * Compute a deterministic SHA-256 fingerprint for a client tool from its name,
+ * `inputSchema`, and `outputSchema`. Persisted on `PendingAsyncTool` so
+ * `resumeToolResults` and deferred `.resolve()`/`.fail()`/`.cancel()` reject
+ * a different tool definition sharing the same public name.
+ */
+export async function computeToolFingerprint(tool: Tool): Promise<string | undefined> {
+  if (!isClientTool(tool)) {
+    return undefined;
+  }
+  const outputSchema =
+    isUnifiedTool(tool) && tool.function.outputSchema !== undefined
+      ? tool.function.outputSchema
+      : undefined;
+  return fingerprintKeyMaterial({
+    name: tool.function.name,
+    input: describeSchemaForFingerprint(tool.function.inputSchema),
+    output: outputSchema !== undefined ? describeSchemaForFingerprint(outputSchema) : null,
+  });
 }
 
 /**
@@ -936,9 +1091,19 @@ function buildCallIdToNameMap(
 
 type HookOutput = string | models.FunctionCallOutputItemOutputUnion1[];
 
+function isSameHookOutput(a: HookOutput, b: HookOutput): boolean {
+  if (typeof a === 'string' && typeof b === 'string') {
+    return a === b;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+  return false;
+}
+
 /**
  * Invoke `onResponseReceived`, validate the return against the tool's
- * `outputSchema`, and convert the result (or any error) to a
+ * `outputSchema`, and convert the validated result (or any error) to a
  * `FunctionCallOutputItem.output` payload.
  */
 // biome-ignore lint: parameters match the internal API shape
@@ -965,7 +1130,7 @@ async function invokeOnResponseReceived(
     if (!validation.success) {
       return formatHookError(validation.error.message, parsed);
     }
-    return toFunctionCallOutputValue(hookResult);
+    return toFunctionCallOutputValue(validation.data);
   } catch (err) {
     // Preserve the caller's original output alongside the hook error so
     // the model can distinguish a hook failure from a tool-reported error.
@@ -976,7 +1141,7 @@ async function invokeOnResponseReceived(
 /**
  * Compute the (optional) replacement output for a single HITL
  * `function_call_output` item. Returns `null` when the caller-supplied output
- * is schema-conformant and should be left untouched.
+ * is already identical to the `outputSchema`-validated payload.
  */
 // biome-ignore lint: parameters match the internal API shape
 async function computeHitlItemOutput(
@@ -992,11 +1157,14 @@ async function computeHitlItemOutput(
     return invokeOnResponseReceived(tool, parsed, context, contextStore, sharedSchema);
   }
 
-  // No hook — validate the parsed raw output against outputSchema. On
-  // success, leave the item untouched; on failure, surface an error wrapper.
+  // No hook — validate the parsed raw output against outputSchema. Serialize
+  // `validation.data` so extra fields stripped by `outputSchema` (or defaults /
+  // transforms) are never forwarded to the model, while leaving already-
+  // identical items untouched to preserve array references.
   const validation = z4.safeParse(tool.function.outputSchema, parsed);
   if (validation.success) {
-    return null;
+    const serialized = toFunctionCallOutputValue(validation.data);
+    return isSameHookOutput(item.output, serialized) ? null : serialized;
   }
   return formatHookError(validation.error.message, parsed);
 }
