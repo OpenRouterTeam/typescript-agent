@@ -1,5 +1,12 @@
 # @openrouter/mcp
 
+## 1.1.10
+
+### Patch Changes
+
+- Updated dependencies [[`277740e`](https://github.com/OpenRouterTeam/typescript-agent/commit/277740ee53ce596203591f0fb7ea1226918a519a)]:
+  - @openrouter/agent@1.3.2
+
 ## 1.1.9
 
 ### Patch Changes
