@@ -52,6 +52,14 @@ export type HookRegistry = Record<string, HookDefinition>;
 // `context.sessionId` (LifecycleHookContext), which the manager populates
 // via `setSessionId()`.
 
+/**
+ * `toolInput` on the tool hook payloads (PreToolUse, PostToolUse,
+ * PostToolUseFailure, PermissionRequest) is the JSON-parsed wire arguments,
+ * before the tool's `inputSchema` runs. A PreToolUse `mutatedInput` replaces
+ * those wire arguments and is then parsed by `inputSchema` like the original.
+ * Handlers that allow or deny on a field value should parse `toolInput` with
+ * the tool's `inputSchema` first so they check the value `execute` receives.
+ */
 export const PreToolUsePayloadSchema = z4.object({
   toolName: z4.string(),
   toolInput: z4.record(z4.string(), z4.unknown()),

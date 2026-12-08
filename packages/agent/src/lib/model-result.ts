@@ -159,6 +159,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * `toolCall.arguments` is the JSON-parsed wire payload. Parse it with the
+ * tool's inputSchema so callbacks see the same input `execute` gets. A value
+ * the schema rejects is returned as is; `execute` reports that error.
+ */
+function parseToolInput(tool: Tool, args: unknown): unknown {
+  if (!isClientTool(tool)) {
+    return args;
+  }
+  const parsed = z4.safeParse(tool.function.inputSchema, args);
+  return parsed.success ? parsed.data : args;
+}
+
+/**
  * Relax a tool choice that *forces* a tool call, for follow-up turns after a
  * tool round has executed (DEV-785).
  *
@@ -1888,7 +1901,7 @@ export class ModelResult<
       try {
         resolution = resolveLoopKeyMaterial(
           isClientTool(tool) ? tool.function.loopKey : undefined,
-          (toolCall.arguments ?? {}) as Record<string, unknown>,
+          (parseToolInput(tool, toolCall.arguments) ?? {}) as Record<string, unknown>,
         );
       } catch (error) {
         console.warn(
@@ -2088,7 +2101,12 @@ export class ModelResult<
     // The parse-error guard in runToolWithHooks already rejected raw-string
     // arguments, so what remains is the parsed record (or null/undefined for
     // no-args calls — coerced to {} the same way the PreToolUse payload is).
-    const callArguments = (toolCall.arguments ?? {}) as Record<string, unknown>;
+    // Key on the inputSchema-parsed input so calls that `execute` sees as
+    // equal share a fingerprint however the model spelled them.
+    const callArguments = (parseToolInput(tool, toolCall.arguments) ?? {}) as Record<
+      string,
+      unknown
+    >;
     /*
      * Reuse what `beginDoomLoopRound` resolved for this call when it declared
      * the round. `loopKey` is user code — it may count, log, or return a fresh
@@ -3832,12 +3850,10 @@ export class ModelResult<
       return JSON.stringify(value.result.result);
     }
 
-    // `toolCall.arguments` is the JSON-parsed wire payload. Parse it with the
-    // tool's inputSchema so the mapper sees the same input `execute` got. A
-    // non-record value here signals a real upstream bug we want surfaced, not
-    // a case to paper over with `{}`.
-    const parsed = z4.safeParse(value.tool.function.inputSchema, value.toolCall.arguments);
-    const input: unknown = parsed.success ? parsed.data : value.toolCall.arguments;
+    // The mapper sees the same input `execute` got. A non-record value here
+    // signals a real upstream bug we want surfaced, not a case to paper over
+    // with `{}`.
+    const input = parseToolInput(value.tool, value.toolCall.arguments);
     if (!isRecord(input)) {
       throw new Error(
         `toolCall.arguments for "${value.toolCall.name}" must be an object after Zod validation, got ${describeNonRecord(input)}`,
@@ -5134,9 +5150,22 @@ export class ModelResult<
       return;
     }
 
+    const tools = this.options.tools;
+    // nextTurnParams callbacks get the inputSchema-parsed input, the same
+    // value `execute` received, not the wire arguments.
+    const parsedCalls = toolCalls.map((call) => {
+      const tool = tools.find((t) => isClientTool(t) && t.function.name === call.name);
+      return tool
+        ? {
+            ...call,
+            arguments: parseToolInput(tool, call.arguments),
+          }
+        : call;
+    });
+
     const computedParams = await executeNextTurnParamsFunctions(
-      toolCalls,
-      this.options.tools,
+      parsedCalls,
+      tools,
       this.resolvedRequest,
     );
 
