@@ -404,11 +404,17 @@ export type ToolOutputContentItem =
 /**
  * Result of toModelOutput function.
  * The 'content' type passes value array directly as tool output.
+ * The 'json' type sends `JSON.stringify(value)` as tool output.
  */
-export type ToModelOutputResult = {
-  type: 'content';
-  value: ToolOutputContentItem[];
-};
+export type ToModelOutputResult =
+  | {
+      type: 'content';
+      value: ToolOutputContentItem[];
+    }
+  | {
+      type: 'json';
+      value: unknown;
+    };
 
 /**
  * Function to convert tool execution output to model-facing output.
