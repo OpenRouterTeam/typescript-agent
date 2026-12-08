@@ -67,6 +67,13 @@ function isPlainMutableObject(value: unknown): value is Record<string, unknown> 
  *   `abortInflight()` has a deterministic effect on the chain itself (not just
  *   on handlers that happen to consult the signal). For hooks with a block
  *   field, bailing out before every handler ran reports `blocked: true`.
+ * - Fail closed for blocking hooks: for a hook with a block field
+ *   (PreToolUse, UserPromptSubmit), a throwing handler, matcher or filter,
+ *   or a handler result that fails `options.resultSchema`, stops the chain
+ *   with `blocked: true` and a `blockReason` instead of being logged and
+ *   skipped, because the failing handler may be the guard that would have
+ *   blocked. Other hooks keep log-and-continue. Strict mode
+ *   (`throwOnHandlerError`) still re-throws.
  *
  * Payload isolation: the initial payload is shallow-cloned before entering the
  * chain so mutation piping (via {@link HOOK_BEHAVIOR}) doesn't mutate the
@@ -98,12 +105,14 @@ export async function executeHandlerChain<P, R>(
       } as P)
     : initialPayload;
   let blocked = false;
+  let blockReason: string | undefined;
   let mutated = false;
 
   // Per-hook mutation/block behavior. Hooks absent from the table (all
   // observation-only hooks and every custom hook) collect results without
   // altering the payload or short-circuiting.
   const behavior = (HOOK_BEHAVIOR as Partial<Record<string, HookBehavior>>)[options.hookName];
+  const failsClosed = behavior?.blockField !== undefined;
 
   for (let i = 0; i < entries.length; i++) {
     // Cooperative abort: bail out of the chain when abortInflight() has fired.
@@ -113,8 +122,9 @@ export async function executeHandlerChain<P, R>(
       // A hook that can block (PreToolUse, UserPromptSubmit) fails closed:
       // the handlers left unrun may include the guard that would have
       // blocked, so an aborted chain must not read as an approval.
-      if (behavior?.blockField) {
+      if (failsClosed) {
         blocked = true;
+        blockReason = `Blocked: ${options.hookName} hook chain was aborted before every handler ran`;
       }
       break;
     }
@@ -124,52 +134,39 @@ export async function executeHandlerChain<P, R>(
       continue;
     }
 
-    // Matcher and filter checks run under the same error policy as handlers:
-    // in non-strict mode a throwing user-supplied matcher function or filter
-    // is logged and the entry skipped, instead of crashing the whole chain.
-    const gate = evaluateEntryGate(entry, currentPayload, i, options);
-    if (gate === 'skip') {
+    const outcome = await runEntry<P, R>(entry, currentPayload, context, i, options, failsClosed);
+    if (outcome.kind === 'failed') {
+      blocked = true;
+      blockReason = outcome.reason;
+      break;
+    }
+    if (outcome.kind === 'async') {
+      // Fire-and-forget: track the (optional) work promise for drain/timeout.
+      if (outcome.trackedWork !== undefined) {
+        pending.push(outcome.trackedWork);
+      }
+      continue;
+    }
+    if (outcome.kind === 'skip') {
+      // Matcher/filter rejected the entry, void return, or a failure of a
+      // non-blocking hook in non-strict mode.
       continue;
     }
 
-    try {
-      const returnValue = await entry.handler(currentPayload, context);
-      const outcome = classifyHandlerReturn<R>(returnValue, i, options);
+    const result = outcome.result;
+    results.push(result);
 
-      if (outcome.kind === 'async') {
-        // Fire-and-forget: track the (optional) work promise for drain/timeout.
-        if (outcome.trackedWork !== undefined) {
-          pending.push(outcome.trackedWork);
-        }
-        continue;
-      }
-      if (outcome.kind === 'skip') {
-        // Void return, or result-schema validation failed in non-strict mode.
-        continue;
-      }
+    // Apply mutation piping -- only hooks with declared mutations participate.
+    const applied = applyMutations(currentPayload, result, behavior?.mutations);
+    if (applied !== currentPayload) {
+      currentPayload = applied;
+      mutated = true;
+    }
 
-      const result = outcome.result;
-      results.push(result);
-
-      // Apply mutation piping -- only hooks with declared mutations participate.
-      if (behavior?.mutations) {
-        const applied = applyMutations(currentPayload, result, behavior.mutations);
-        if (applied !== currentPayload) {
-          currentPayload = applied;
-          mutated = true;
-        }
-      }
-
-      // Short-circuit on the hook's declared block field.
-      if (behavior?.blockField && isBlockTriggered(result, behavior.blockField)) {
-        blocked = true;
-        break;
-      }
-    } catch (error) {
-      if (options.throwOnHandlerError) {
-        throw error;
-      }
-      console.warn(`[HooksManager] Handler ${i} for hook "${options.hookName}" threw:`, error);
+    // Short-circuit on the hook's declared block field.
+    if (behavior?.blockField && isBlockTriggered(result, behavior.blockField)) {
+      blocked = true;
+      break;
     }
   }
 
@@ -178,6 +175,9 @@ export async function executeHandlerChain<P, R>(
     pending,
     finalPayload: currentPayload,
     blocked,
+    ...(blockReason !== undefined && {
+      blockReason,
+    }),
     mutated,
   };
 }
@@ -188,14 +188,16 @@ export async function executeHandlerChain<P, R>(
  * Matchers fail closed: if a matcher is registered and no toolName is
  * available for this emit, the handler is skipped rather than invoked
  * globally. A throwing matcher function or filter is re-thrown in strict
- * mode, or logged and treated as a skip otherwise.
+ * mode; otherwise it is logged and treated as a skip, or as `fail` for a
+ * blocking hook so the chain fails closed.
  */
 function evaluateEntryGate<P, R>(
   entry: HookEntry<P, R>,
   payload: P,
   index: number,
   options: ExecuteChainOptions,
-): 'run' | 'skip' {
+  failsClosed: boolean,
+): 'run' | 'skip' | 'fail' {
   try {
     // Matcher first; the filter must not run when the matcher already
     // rejected the entry (filters can be effectful or expensive).
@@ -211,10 +213,86 @@ function evaluateEntryGate<P, R>(
       throw error;
     }
     console.warn(
-      `[HooksManager] Matcher/filter for handler ${index} of hook "${options.hookName}" threw:`,
+      `[HooksManager] Matcher/filter for handler ${index} of hook "${options.hookName}" threw${failsClosed ? '; failing closed' : ''}:`,
       error,
     );
-    return 'skip';
+    return failsClosed ? 'fail' : 'skip';
+  }
+}
+
+type EntryOutcome<R> =
+  | HandlerReturnOutcome<R>
+  | {
+      kind: 'failed';
+      reason: string;
+    };
+
+/**
+ * Evaluate an entry's matcher/filter and, when it passes, run its handler.
+ * Matcher and filter checks run under the same error policy as handlers:
+ * in non-strict mode a throwing user-supplied matcher function or filter is
+ * logged and the entry skipped (or, for blocking hooks, reported as `failed`
+ * so the chain fails closed), instead of crashing the whole chain.
+ */
+async function runEntry<P, R>(
+  entry: HookEntry<P, R>,
+  payload: P,
+  context: LifecycleHookContext,
+  index: number,
+  options: ExecuteChainOptions,
+  failsClosed: boolean,
+): Promise<EntryOutcome<R>> {
+  const gate = evaluateEntryGate(entry, payload, index, options, failsClosed);
+  if (gate === 'skip') {
+    return {
+      kind: 'skip',
+    };
+  }
+  if (gate === 'fail') {
+    return {
+      kind: 'failed',
+      reason: `Blocked: ${options.hookName} hook matcher/filter for handler ${index} threw`,
+    };
+  }
+  return runHandler<P, R>(entry, payload, context, index, options, failsClosed);
+}
+
+/**
+ * Run one handler and classify its return value under the chain's error
+ * policy. A throw or an invalid result is re-thrown in strict mode; otherwise
+ * it is logged and reported as `failed` for blocking hooks (so the chain
+ * fails closed) or `skip` for every other hook.
+ */
+async function runHandler<P, R>(
+  entry: HookEntry<P, R>,
+  payload: P,
+  context: LifecycleHookContext,
+  index: number,
+  options: ExecuteChainOptions,
+  failsClosed: boolean,
+): Promise<EntryOutcome<R>> {
+  try {
+    const returnValue = await entry.handler(payload, context);
+    return classifyHandlerReturn<R>(returnValue, index, {
+      ...options,
+      throwOnHandlerError: options.throwOnHandlerError || failsClosed,
+    });
+  } catch (error) {
+    if (options.throwOnHandlerError) {
+      throw error;
+    }
+    console.warn(
+      `[HooksManager] Handler ${index} for hook "${options.hookName}" failed${failsClosed ? '; failing closed' : ''}:`,
+      error,
+    );
+    return failsClosed
+      ? {
+          kind: 'failed',
+          reason: `Blocked: ${options.hookName} hook handler ${index} failed`,
+        }
+      : {
+          kind: 'skip',
+        };
   }
 }
 
@@ -366,8 +444,12 @@ function isUnrefable(handle: unknown): handle is {
 /**
  * Apply mutation fields from a result onto the current payload.
  */
-function applyMutations<P, R>(payload: P, result: R, mutationMap: Record<string, string>): P {
-  if (typeof result !== 'object' || result === null) {
+function applyMutations<P, R>(
+  payload: P,
+  result: R,
+  mutationMap: Record<string, string> | undefined,
+): P {
+  if (mutationMap === undefined || typeof result !== 'object' || result === null) {
     return payload;
   }
 

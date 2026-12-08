@@ -361,7 +361,7 @@ describe('HooksManager', () => {
       ).rejects.toThrow('Invalid payload for hook "PreToolUse"');
     });
 
-    it('default mode logs and short-circuits when payload is invalid', async () => {
+    it('default mode logs and fails closed when a blocking hook payload is invalid', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const manager = new HooksManager();
       const handler = vi.fn();
@@ -377,7 +377,7 @@ describe('HooksManager', () => {
       expect(warnSpy).toHaveBeenCalled();
       expect(handler).not.toHaveBeenCalled();
       expect(result.results).toEqual([]);
-      expect(result.blocked).toBe(false);
+      expect(result.blocked).toBe(true);
       warnSpy.mockRestore();
     });
 
