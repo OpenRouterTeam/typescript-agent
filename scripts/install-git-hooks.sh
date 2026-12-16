@@ -12,7 +12,7 @@ hook_dir=$1
 root=$(git rev-parse --show-toplevel)
 # prepare runs from the package directory; skip when that is not where git finds the hooks, as when a
 # source archive is installed inside another checkout.
-[ "$root/$hook_dir" -ef "$(basename "$hook_dir")" ] || exit 0
+[ "$(cd "$root/$hook_dir" 2>/dev/null && pwd -P)" = "$(cd "$(basename "$hook_dir")" 2>/dev/null && pwd -P)" ] || exit 0
 hooks=$(git rev-parse --path-format=absolute --git-common-dir)/hooks
 marker="installed by scripts/install-git-hooks.sh"
 
