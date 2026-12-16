@@ -1,0 +1,40 @@
+#!/bin/sh
+# Install each hook in HOOK_DIR (relative to the repository root) as a shim in the repository's own
+# .git/hooks. Never set core.hooksPath: a repo-local value skips a machine-wide hooks path (core.hooksPath
+# in global or system config), whose hooks run their own checks and then chain to .git/hooks.
+set -eu
+
+if [ "${CI:-}" = "true" ] || ! git rev-parse --git-dir >/dev/null 2>&1; then
+    exit 0
+fi
+
+hook_dir=$1
+root=$(git rev-parse --show-toplevel)
+hooks=$(git rev-parse --path-format=absolute --git-common-dir)/hooks
+marker="installed by scripts/install-git-hooks.sh"
+
+# Remove a repo-local hooks path left by an earlier setup; preserve any other custom value.
+case "$(git config --local --get core.hooksPath || true)" in
+    "$hook_dir" | "$hook_dir/" | "$hook_dir/_" | .husky | .husky/_)
+        git config --local --unset core.hooksPath
+        ;;
+esac
+
+mkdir -p "$hooks"
+for source in "$root/$hook_dir"/*; do
+    [ -f "$source" ] || continue
+    name=$(basename "$source")
+    target="$hooks/$name"
+    if [ -e "$target" ] && ! grep -q "$marker" "$target"; then
+        echo "Kept your existing $target; call $hook_dir/$name from it to run this repository's hook."
+        continue
+    fi
+    cat >"$target" <<SHIM
+#!/bin/sh
+# $marker
+hook="\$(git rev-parse --show-toplevel)/$hook_dir/$name"
+[ -f "\$hook" ] || exit 0
+exec sh -e "\$hook" "\$@"
+SHIM
+    chmod +x "$target"
+done
