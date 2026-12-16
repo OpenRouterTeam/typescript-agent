@@ -10,6 +10,9 @@ fi
 
 hook_dir=$1
 root=$(git rev-parse --show-toplevel)
+# prepare runs from the package directory; skip when that is not where git finds the hooks, as when a
+# source archive is installed inside another checkout.
+[ "$root/$hook_dir" -ef "$(basename "$hook_dir")" ] || exit 0
 hooks=$(git rev-parse --path-format=absolute --git-common-dir)/hooks
 marker="installed by scripts/install-git-hooks.sh"
 
@@ -34,6 +37,11 @@ for source in "$root/$hook_dir"/*; do
 # $marker
 hook="\$(git rev-parse --show-toplevel)/$hook_dir/$name"
 [ -f "\$hook" ] || exit 0
+# Same environment as Husky's runner: optional init script, HUSKY=0 to skip, and local binaries on PATH.
+init="\${XDG_CONFIG_HOME:-\$HOME/.config}/husky/init.sh"
+[ -f "\$init" ] && . "\$init"
+[ "\${HUSKY-}" = "0" ] && exit 0
+export PATH="node_modules/.bin:\$PATH"
 exec sh -e "\$hook" "\$@"
 SHIM
     chmod +x "$target"
