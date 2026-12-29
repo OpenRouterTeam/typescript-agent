@@ -256,6 +256,156 @@ describe('fromClaudeMessages', () => {
         },
       ]);
     });
+
+    it('emits function_call_output for empty string tool_result content', () => {
+      const claudeMessages: ClaudeMessageParam[] = [
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 't1',
+              name: 'grep',
+              input: {
+                q: 'x',
+              },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 't1',
+              content: '',
+            },
+          ],
+        },
+      ];
+
+      const result = fromClaudeMessages(claudeMessages);
+
+      expect(result).toEqual([
+        {
+          type: 'function_call',
+          callId: 't1',
+          name: 'grep',
+          arguments: '{"q":"x"}',
+          id: 't1',
+          status: 'completed',
+        },
+        {
+          type: 'function_call_output',
+          callId: 't1',
+          output: '',
+        },
+      ]);
+    });
+
+    it('emits function_call_output for empty array tool_result content', () => {
+      const claudeMessages: ClaudeMessageParam[] = [
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 't2',
+              name: 'grep',
+              input: {
+                q: 'x',
+              },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 't2',
+              content: [],
+            },
+          ],
+        },
+      ];
+
+      const result = fromClaudeMessages(claudeMessages);
+
+      expect(result).toEqual([
+        {
+          type: 'function_call',
+          callId: 't2',
+          name: 'grep',
+          arguments: '{"q":"x"}',
+          id: 't2',
+          status: 'completed',
+        },
+        {
+          type: 'function_call_output',
+          callId: 't2',
+          output: '',
+        },
+      ]);
+    });
+
+    it('emits function_call_output alongside image_generation_call for image-only tool_result', () => {
+      const claudeMessages: ClaudeMessageParam[] = [
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 't3',
+              name: 'screenshot',
+              input: {},
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 't3',
+              content: [
+                {
+                  type: 'image',
+                  source: {
+                    type: 'url',
+                    url: 'https://example.com/a.png',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ];
+
+      const result = fromClaudeMessages(claudeMessages);
+
+      expect(result).toEqual([
+        {
+          type: 'function_call',
+          callId: 't3',
+          name: 'screenshot',
+          arguments: '{}',
+          id: 't3',
+          status: 'completed',
+        },
+        {
+          type: 'image_generation_call',
+          id: 't3-image-0',
+          result: 'https://example.com/a.png',
+          status: 'completed',
+        },
+        {
+          type: 'function_call_output',
+          callId: 't3',
+          output: '',
+        },
+      ]);
+    });
   });
 
   describe('tool_use blocks', () => {
