@@ -137,7 +137,7 @@ export function fromClaudeMessages(messages: ClaudeMessageParam[]): ClaudeMessag
 
       if (typeof toolResultBlock.content === 'string') {
         toolOutput = toolResultBlock.content;
-      } else {
+      } else if (Array.isArray(toolResultBlock.content)) {
         // Extract text and handle images separately
         const textParts: string[] = [];
         const imageParts: ClaudeImageBlockParam[] = [];
@@ -174,10 +174,9 @@ export function fromClaudeMessages(messages: ClaudeMessageParam[]): ClaudeMessag
         });
       }
 
-      // Add the function call output for the text portion (if any)
-      if (toolOutput.length > 0) {
-        result.push(createFunctionCallOutput(toolResultBlock.tool_use_id, toolOutput));
-      }
+      // Always emit a function_call_output so the tool_use_id remains paired
+      // with its function_call even when the text portion is empty.
+      result.push(createFunctionCallOutput(toolResultBlock.tool_use_id, toolOutput));
     }
 
     // Process text and image blocks (these become message content)
